@@ -1,0 +1,8 @@
+.rays { position: fixed; inset: 0; overflow: hidden; pointer-events: none; z-index: -1; background: var(--paper, #e9e6e1); }
+.rays svg { width: 100%; height: 100%; display: block; }
+.rays-paper { fill: var(--paper, #e9e6e1); }
+.rays-mottle { mix-blend-mode: multiply; }
+.rays-bands polygon { opacity: .9; transform-origin: -520px 1180px; animation: ray-in 1s cubic-bezier(.2,.8,.25,1) backwards; }
+.rays-grain { mix-blend-mode: multiply; opacity: .55; }
+@keyframes ray-in { from { transform: rotate(-4deg); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .rays-bands polygon { animation: none; } }

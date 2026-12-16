@@ -1,0 +1,40 @@
+/* Popups: dark glass over the installer's drifting ribbons, accent sweep on top, text rising in.
+   The shared pieces (ribbons, sweep, mark, level colours) live in glass.css. */
+@import './glass.css';
+
+.stack { display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; padding: 14px 12px 12px; }
+
+.n { width: 380px; animation: n-in .55s var(--ease) both; }
+.n.out { animation: n-out .32s cubic-bezier(.7, 0, .84, 0) both; }
+@keyframes n-in { from { opacity: 0; transform: translateY(34px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes n-out { to { opacity: 0; transform: translateX(110%); } }
+
+.n-head { display: flex; align-items: flex-start; gap: 14px; padding: 19px 38px 13px 14px; }
+.n-tile { position: relative; width: 46px; height: 46px; flex-shrink: 0; display: grid; place-items: center;
+  border: 1px solid var(--lv); background: rgba(var(--lv-rgb), .14); color: var(--lv);
+  box-shadow: 0 0 22px rgba(var(--lv-rgb), .3); animation: n-mark .9s cubic-bezier(.2,1.4,.4,1) .08s both; }
+.n-tile .ic { width: 22px; height: 22px; stroke-width: 2.4; }
+.n-tile::after { content: ''; position: absolute; inset: -1px; border: 2px solid var(--lv); opacity: 0; animation: n-burst 1.3s var(--ease) .3s both; }
+@keyframes n-mark { 0% { opacity: 0; transform: scale(.3) rotate(-90deg); } 60% { opacity: 1; } 100% { transform: none; } }
+@keyframes n-burst { 0% { opacity: .8; transform: scale(1); } 100% { opacity: 0; transform: scale(2.6) rotate(45deg); } }
+/* the check mark draws itself, like the installer's done screen */
+.n.good .n-tile .ic path { stroke-dasharray: 24; stroke-dashoffset: 24; animation: n-draw .55s var(--ease) .5s forwards; }
+@keyframes n-draw { to { stroke-dashoffset: 0; } }
+
+.n-txt { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.n-src { display: flex; align-items: center; gap: 6px; font-size: 10.5px; font-weight: 700; letter-spacing: 1.3px; text-transform: uppercase; color: rgba(255,255,255,.55); animation: gl-up .6s var(--ease) .1s both; }
+.n-title { font-size: 17px; line-height: 1.2; font-weight: 800; letter-spacing: -.3px; margin-top: 4px; color: #fff;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.n-body { color: rgba(236,235,241,.72); font-size: 12.5px; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; animation: gl-up .7s var(--ease) .4s both; }
+.n-x { position: absolute; top: 8px; right: 8px; z-index: 2; width: 24px; height: 24px; display: grid; place-items: center; background: none; color: rgba(255,255,255,.5); transition: color .15s, background .15s, transform .2s; }
+.n-x:hover { color: #fff; background: rgba(255,255,255,.12); transform: rotate(90deg); }
+
+.n-timer { display: block; height: 2px; width: 100%; background: var(--lv); opacity: .85; transform-origin: left; animation: n-timer linear both; }
+@keyframes n-timer { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+
+.n-btns { display: grid; grid-template-columns: 1fr 1fr; height: 38px; background: rgba(0,0,0,.38); border-top: 1px solid rgba(255,255,255,.07); }
+.n-btns button { background: none; font-size: 13.5px; transition: background .12s, filter .12s; animation: gl-up .6s var(--ease) .5s both; }
+.n-btns button:hover { background: rgba(255,255,255,.08); }
+.n-btns button.go { background: var(--lv); color: var(--lv-ink); font-weight: 700; }
+.n-btns button.go:hover { filter: brightness(1.1); background: var(--lv); }
+.n-btns button:active { filter: brightness(.9); }

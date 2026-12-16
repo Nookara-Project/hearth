@@ -1,0 +1,25 @@
+/* The checklist card above the composer. Square corners, like everything else. */
+.cl-wrap { padding: 0 18px 8px; }
+.cl { max-width: 860px; margin: 0 auto; background: var(--surface); border: 1px solid var(--line-2); animation: rise .3s var(--ease) both; }
+.cl-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 12px; background: none; border: 0; color: var(--ink); text-align: left; font-size: 12.5px; }
+.cl-head:hover { background: var(--surface-2); }
+.cl-head b { font-weight: 650; }
+.cl-head > .ic:first-child { color: var(--accent); }
+.cl-cur { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.cl-n { margin-left: auto; font: 11.5px var(--mono); color: var(--dim); }
+.cl-cur + .cl-n { margin-left: 0; }
+.cl-chev { color: var(--dim); transition: transform .2s var(--ease); }
+.cl-chev.open { transform: rotate(180deg); }
+.cl-bar { height: 2px; background: var(--surface-3); }
+.cl-bar i { display: block; height: 2px; background: var(--accent); transition: width .5s var(--ease); }
+.cl.all .cl-bar i { background: var(--up); }
+.cl-list { list-style: none; margin: 0; padding: 6px 0; max-height: 188px; overflow-y: auto; }
+.cl-list li { display: flex; align-items: flex-start; gap: 9px; padding: 3px 12px; font-size: 12.5px; line-height: 1.45; animation: rise .25s var(--ease) both; }
+.cl-mark { width: 15px; height: 20px; display: grid; place-items: center; flex-shrink: 0; }
+.cl-box { width: 12px; height: 12px; border: 1.5px solid var(--line-2); }
+.cl-list li.completed .cl-mark { color: var(--accent); }
+.cl-list li.completed .cl-txt { color: var(--dim); text-decoration: line-through; text-decoration-color: rgba(255,255,255,.2); }
+.cl-list li.in_progress .cl-txt { color: var(--ink); font-weight: 600; }
+.cl-list li.pending .cl-txt { color: var(--muted); }
+.cl-txt { min-width: 0; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { .cl, .cl-list li, .cl-chev, .cl-bar i { animation: none; transition: none; } .cl .spin { animation: none; } }
