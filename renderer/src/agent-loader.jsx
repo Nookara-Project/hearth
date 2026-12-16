@@ -1,5 +1,5 @@
 // The small loader on the "Working" line: Hearth's shape-building loader, but the outline
-// turns into what the agent is doing (a pencil while it writes, a page while it reads,
+// turns into what the agent is doing (a pencil while it writes, a page while it reads, a set square while it designs,
 // a terminal for commands, a magnifier while it searches...). Between tools it keeps
 // rebuilding itself like the big loader. Every shape is resampled to the same number of
 // points, so CSS can morph one path into the next.
@@ -35,6 +35,7 @@ const SHAPES = {
   globe: resample(circle(12, 12, 9)),
   agents: resample([[12, 2], [20.5, 7], [20.5, 17], [12, 22], [3.5, 17], [3.5, 7]]),
   list: resample([[5, 3], [19, 3], [19, 21], [5, 21]]),
+  ruler: resample([[4, 2.5], [21.5, 20], [4, 20]]), // a set square, for mockups
 };
 const THINK = ['square', 'octagon', 'diamond', 'bracket'];
 
@@ -42,6 +43,8 @@ const THINK = ['square', 'octagon', 'diamond', 'bracket'];
 export function activityOf(name) {
   const n = String(name || '').toLowerCase();
   if (!n) return null;
+  if (/mockup/.test(n)) return { shape: 'ruler', label: 'Designing' };
+  if (/session/.test(n)) return { shape: 'agents', label: 'Working with sessions' };
   if (/(write|edit|notebook|create_file|apply_patch|patch)/.test(n)) return { shape: 'pencil', label: 'Writing' };
   if (/(read|view_image|cat\b|open_file)/.test(n)) return { shape: 'page', label: 'Reading' };
   if (/(bash|powershell|shell|command|exec|terminal|run)/.test(n)) return { shape: 'terminal', label: 'Running a command' };
@@ -75,6 +78,7 @@ export default function AgentLoader({ tool, size = 20 }) {
       {/* a little prompt inside the terminal, a line of text on the page */}
       <path className={'al-in' + (shape === 'terminal' ? ' on' : '')} d="M7 9.5L10 12L7 14.5M12 15h5" stroke="#fff" />
       <path className={'al-in' + (shape === 'page' ? ' on' : '')} d="M8 12h8M8 15.5h6" stroke="#fff" />
+      <path className={'al-in' + (shape === 'ruler' ? ' on' : '')} d="M7.5 11.2L12.6 16.5H7.5Z" stroke="#fff" />
     </svg>
   );
 }

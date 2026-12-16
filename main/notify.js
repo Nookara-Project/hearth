@@ -12,7 +12,7 @@ const UA = { 'User-Agent': 'Hearth/0.1' };
 const WIDTH = 380;
 const MAX_SHOWN = 4;
 
-let here, getMain, navigate, onSettingsChanged;
+let here, getMain, navigate, onSettingsChanged, startFix;
 let popup = null;
 let popupReady = false;
 let tray = null;
@@ -72,7 +72,7 @@ async function pollStatus() {
   if (!seen.status) {
     seen.status = now;
     const down = all.filter((c) => c.status === 'down' && !muted.has(c.id));
-    if (down.length) push({ kind: 'serviceDown', level: 'bad', tab: 'overview',
+    if (down.length) push({ kind: 'serviceDown', level: 'bad', tab: 'overview', fix: fixInfo(down),
       title: down.length === 1 ? `${down[0].name} is down` : `${down.length} services are down`,
       body: down.length === 1 ? down[0].msg || down[0].cat : down.map((c) => c.name).join(', ') });
     return;
@@ -88,8 +88,18 @@ async function pollStatus() {
   seen.status = now;
   for (const [kind, list] of Object.entries(groups)) {
     const [title, body] = list.length === 1 ? STATUS_TEXT[kind](list[0]) : [`${list.length} ${MANY[kind]}`, list.map((c) => c.name).join(', ')];
-    push({ kind, level: LEVEL[kind], title, body, tab: 'overview', link: list.length === 1 ? list[0].link : undefined });
+    push({ kind, level: LEVEL[kind], title, body, tab: 'overview', link: list.length === 1 ? list[0].link : undefined, ...(kind === 'serviceDown' ? { fix: fixInfo(list) } : {}) });
   }
+}
+
+// What a "Fix it" press hands the agent: the services that are down and what their checks said.
+function fixInfo(list) {
+  return list.slice(0, 8).map((c) => ({ name: String(c.name || c.id), cat: c.cat || '', msg: c.msg || '', link: c.link || '' }));
+}
+export function fixPrompt(fix) {
+  const lines = fix.map((c) => `- ${c.name}${c.cat ? ` (${c.cat})` : ''}${c.msg ? `: the check says "${c.msg}"` : ''}${c.link ? ` [${c.link}]` : ''}`);
+  return (fix.length === 1 ? 'This service just went down on my status checks:' : 'These services just went down on my status checks:') + '\n' + lines.join('\n') +
+    '\n\nFind out why and fix it. Check first and tell me what you found. Ask me before anything risky or hard to undo (restarts of shared things, deleting data, changing configs you aren\'t sure about). When it\'s back up, say what was wrong and what you did.';
 }
 
 // Called by threads.js whenever a Code thread changes state.
@@ -132,6 +142,7 @@ function place(height) {
   const a = display.workArea, parked = parkedPosition();   // under IKE_SHOT the popup stays off-screen
   popup.setBounds({ x: parked ? parked.x - 500 : a.x + a.width - WIDTH - 24 - 4, y: parked ? parked.y : a.y + a.height - h - 4, width: WIDTH + 24, height: h });
   if (!popup.isVisible()) popup.showInactive();
+  popup.setAlwaysOnTop(true, 'screen-saver'); popup.moveTop(); // stay above other always-on-top windows
 }
 
 function showMain(nav) {
@@ -200,15 +211,27 @@ function setNotify(patch) {
 export function settingsChanged() { updateTray(); sync(); overlay.settingsChanged(); }
 
 export function init(opts) {
-  ({ here, getMain, navigate, onSettingsChanged } = opts);
+  ({ here, getMain, navigate, onSettingsChanged, startFix } = opts);
   overlay.init({ here, getMain, showThread: (id) => showMain({ tab: 'code', threadId: id }) });
-  tray = new Tray(trayImage(store.effectiveAccent(), false));
-  tray.on('click', () => showMain());
-  updateTray();
+  // Hidden test runs (IKE_SHOT) get no tray icon: they're force-stopped, and Windows leaves a dead
+  // icon behind for every copy that never got to remove its own.
+  if (!process.env.IKE_SHOT) {
+    tray = new Tray(trayImage(store.effectiveAccent(), false));
+    // remove it on the way out (updates, Quit), so no dead icon is left behind
+    app.on('will-quit', () => { try { tray?.destroy(); } catch {} tray = null; });
+    tray.on('click', () => showMain());
+    updateTray();
+  }
 
   ipcMain.on('notify:ready', () => { popupReady = true; sync(); }); // the page asks once React is listening
   ipcMain.on('notify:size', (_e, h) => place(Number(h) || 0));
   ipcMain.on('notify:dismiss', (_e, id) => { items = items.filter((x) => x.id !== id); sync(); });
+  ipcMain.on('notify:fix', (_e, id) => {
+    const it = items.find((x) => x.id === id);
+    items = items.filter((x) => x.id !== id);
+    sync();
+    if (it?.fix?.length && startFix) startFix(fixPrompt(it.fix));
+  });
   ipcMain.on('notify:open', (_e, id) => {
     const it = items.find((x) => x.id === id);
     items = items.filter((x) => x.id !== id);
@@ -217,7 +240,7 @@ export function init(opts) {
   });
   ipcMain.handle('notify:test', (_e, kind) => {
     const samples = {
-      serviceDown: { level: 'bad', title: 'Nookara is down', body: 'Answered HTTP 502 (this is a test)' },
+      serviceDown: { level: 'bad', title: 'Nookara is down', body: 'Answered HTTP 502 (this is a test)', fix: [{ name: 'Nookara (test)', cat: 'Test', msg: 'This is only a test popup: there is nothing to fix. Just say hi.', link: '' }] },
       serviceUp: { level: 'good', title: 'Nookara is back up', body: 'Nookara (this is a test)' },
       codeNeedsYou: { level: 'warn', title: 'Claude Code needs your OK', body: 'Test thread', tab: 'code' },
     };

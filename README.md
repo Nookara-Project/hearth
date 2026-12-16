@@ -22,6 +22,12 @@ Hearth runs Claude Code, Codex, the Anthropic API, OpenAI, OpenRouter, Ollama an
 - **Import** sessions, memories and a personality from Claude Code.
 - **Usage and cost**: subscription limits, context meter and API-price estimates per thread.
 - **Remote control** (optional): sign in with Nookara and drive your threads from https://ai.nookara.cc (Code tab).
+- **Projects**: pinned project sessions with their own icon, colour and instructions. The project chat is a coordinator that splits work into threads running side by side; open any thread from the project's side panel to talk to it directly.
+- **One session list across devices**: sessions on your other PCs and Cloud machines show in the Code tab under their device, and a new session can run on any of them.
+- **Hearth Cloud**: a headless `hearth` command for Linux, macOS and Windows servers (or a Docker image). Sign in with a device code and it shows up as a Cloud device you control from the app or ai.nookara.cc.
+- **Memory for every agent**: each message brings along the memories that match it, and agents can search the rest. Optional Cloud Memories keep memories and personalities in your Nookara account across devices.
+- **Sessions that work together**: agents can search, read and message other sessions and start child sessions.
+- **UI mockups**: agents can draw a mockup right in the chat.
 - Dark, square-cornered look that follows your Nookara accent colour.
 
 ## Build

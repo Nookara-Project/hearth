@@ -70,6 +70,7 @@ function Agents({ checks, refresh, settings, saveSettings }) {
           <ProviderIcon id="claude-code" size={22} />
           <div><b>Claude Code</b><span>{!checks?.claudeExe ? 'Not found on this PC' : c?.signedIn ? 'Signed in with your Claude account' : 'Uses your Claude Pro or Max plan'}</span></div>
           {c?.signedIn ? <span className="su-ok"><Icon name="check" size={14} />Ready</span>
+            : !checks?.claudeExe ? <button className="btn small" onClick={async () => { await window.ike.claudeInstall(); setMsg('A PowerShell window opened: it installs Claude Code with Anthropic\'s installer, then asks you to sign in. Hearth notices when it\'s done.'); }}>Install Claude Code</button>
             : <button className="btn small" onClick={async () => { const r = await window.ike.setup.claudeLogin(); setMsg(r.ok ? 'A Claude window opened: sign in there (type /login if it does not ask), then close it.' : r.why); }}>Sign in to Claude</button>}
         </div>
         <div className="su-row">

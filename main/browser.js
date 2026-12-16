@@ -217,12 +217,20 @@ function waitLoad(w, ms = 20000) {
   });
 }
 
+// What an agent may open: web pages, and local files straight from disk (a file:// link or a
+// Windows path like C:\\site\\index.html), so it doesn't need a web server to look at a page it made.
+function agentUrl(input) {
+  let u = String(input || '').trim();
+  if (/^[a-z]:[\\/]/i.test(u) || /^\\\\[^\\]/.test(u)) u = pathToFileURL(u).href;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(u)) u = /\s/.test(u) || !/\./.test(u) ? 'https://duckduckgo.com/?q=' + encodeURIComponent(u) : 'https://' + u;
+  if (!/^(https?:\/\/|file:\/\/)/i.test(u)) throw new Error('Only http, https and file:// pages');
+  return u;
+}
+
 // ---------- what agents can do (always in the active tab) ----------
 export async function navigate(url) {
   const w = agentTouch();
-  let u = String(url || '').trim();
-  if (!/^[a-z][a-z0-9+.-]*:/i.test(u)) u = /\s/.test(u) || !/\./.test(u) ? 'https://duckduckgo.com/?q=' + encodeURIComponent(u) : 'https://' + u;
-  if (!/^https?:\/\//i.test(u)) throw new Error('Only http and https pages');
+  const u = agentUrl(url);
   w.loadURL(u).catch(() => {});
   await new Promise((r) => setTimeout(r, 150));
   await waitLoad(w);
@@ -253,7 +261,9 @@ const SNAP_JS = `(() => {
 export async function snapshot() {
   const w = agentTouch();
   await waitLoad(w, 8000);
-  try { return await w.executeJavaScript(SNAP_JS, true); }
+  // an error page (say a file that isn't there) can leave this hanging: give up after 10 s
+  const late = new Promise((_, no) => setTimeout(() => no(new Error('the page did not answer (it may have failed to load: check the address)')), 10000));
+  try { return await Promise.race([w.executeJavaScript(SNAP_JS, true), late]); }
   catch (e) { return { url: w.getURL(), title: w.getTitle(), error: 'Could not read the page: ' + e.message }; }
 }
 
@@ -484,9 +494,7 @@ const tabInfo = (t) => ({ id: t.id, title: t.view.webContents.getTitle().slice(0
 export async function listTabs() { ensure(); return tabs.filter((t) => t.agent).map(tabInfo); }
 export async function openTab(url) {
   ensure();
-  let u = String(url || '').trim() || 'https://duckduckgo.com';
-  if (!/^[a-z][a-z0-9+.-]*:/i.test(u)) u = /\s/.test(u) || !/\./.test(u) ? 'https://duckduckgo.com/?q=' + encodeURIComponent(u) : 'https://' + u;
-  if (!/^https?:\/\//i.test(u)) throw new Error('Only http and https pages');
+  const u = agentUrl(url || 'https://duckduckgo.com');
   const t = newTab(u);
   t.agent = true;
   const w = agentTouch();

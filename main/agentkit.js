@@ -17,6 +17,9 @@ import { overviewShot } from './overview-shot.js';
 import * as dashboard from './dashboard.js';
 import * as pageview from './pageview.js';
 import * as noki from './noki.js';
+import { SESSION_TOOLS, sessionHandlers } from './session-tools.js';
+import { MEMORY_TOOLS, memoryHandlers } from './recall.js';
+import * as mockup from './mockup.js';
 const browser = builtin; // the built-in Hearth Browser
 
 const KEY_FOR = { anthropic: 'anthropic', openai: 'openai', openrouter: 'openrouter', nkai: 'nkai' };
@@ -56,13 +59,49 @@ export function record(provider, model, done) {
 
 // ---------- availability + usage ----------
 let codexCache = { at: 0, v: null };
-function availability() {
+// Ollama counts as set up only when its server really answers (the one in Settings, or this PC's own),
+// and the model dropdown lists what that server actually has, not a fixed list.
+const ollama = { at: 0, ready: false, why: 'checking for Ollama...', base: '', running: null };
+const OLLAMA_LOCAL = 'http://localhost:11434/v1';
+export function refreshOllama(maxAge = 0) {
+  const base = String(store.getSettings().ollamaUrl || OLLAMA_LOCAL).trim().replace(/\/+$/, '');
+  if (ollama.running) return ollama.running;
+  if (base === ollama.base && Date.now() - ollama.at < maxAge) return Promise.resolve(ollama);
+  const key = store.getSecret(KEY_FOR.nkai);
+  ollama.running = (async () => {
+    let ready = false, why = '', models = [];
+    try {
+      const r = await fetch(base + '/models', { signal: AbortSignal.timeout(2500), headers: { 'User-Agent': 'Hearth', ...(key ? { Authorization: 'Bearer ' + key } : {}) } });
+      if (r.status === 401 || r.status === 403) why = 'the Ollama server at ' + base + ' wants a key (Settings > Providers)';
+      else if (!r.ok) why = 'the Ollama server at ' + base + ' answered HTTP ' + r.status;
+      else {
+        const d = await r.json();
+        models = (d.data || d.models || []).map((m) => String(m.id || m.name || '')).filter((id) => id && !/embed/i.test(id)).sort();
+        ready = models.length > 0;
+        if (!ready) why = 'Ollama is running but has no models yet (ollama pull qwen3:8b)';
+      }
+    } catch {
+      why = base === OLLAMA_LOCAL ? 'Ollama isn\'t running on this PC' : 'no answer from the Ollama server at ' + base;
+    }
+    // the dropdown reads this same array (PROVIDERS.nkai.models), so update it in place
+    const list = PROVIDERS.nkai.models;
+    if (ready) list.splice(0, list.length, ...models.map((id) => ({ id, label: id.replace(/:latest$/, '').replace(':', ' ') })));
+    Object.assign(ollama, { at: Date.now(), ready, why, base, running: null });
+    return ollama;
+  })();
+  return ollama.running;
+}
+setTimeout(() => refreshOllama().catch(() => {}), 1500);
+setInterval(() => refreshOllama().catch(() => {}), 5 * 60000).unref?.();
+export function availability() {
   const out = {};
   for (const id of Object.keys(PROVIDERS)) {
     if (id === 'claude-code') { const d = claudeCode.detect(); out[id] = { ready: d.signedIn, why: d.signedIn ? '' : d.detail }; }
+    else if (id === 'nkai') out[id] = { ready: ollama.ready, why: ollama.ready ? '' : ollama.why };
     else if (id === 'codex') {
       codexCache = { at: Date.now(), v: codex.detectNow() };
-      out[id] = { ready: codexCache.v.installed, why: codexCache.v.installed ? '' : codexCache.v.detail };
+      const ok = codexCache.v.installed && codexCache.v.signedIn !== false;
+      out[id] = { ready: ok, why: ok ? '' : codexCache.v.detail };
     } else if (id === 'noki') out[id] = noki.signedIn() ? { ready: true, why: '' } : { ready: false, why: 'not signed in to Nookara' };
     else out[id] = store.getSecret(KEY_FOR[id]) ? { ready: true, why: '' } : { ready: false, why: 'no API key in Settings' };
   }
@@ -143,7 +182,7 @@ const USAGE_DESC = 'Show how much of the Claude subscription limits are used, wh
 
 const B = 'The browser is a real Chromium browser with a saved session (cookies and logins stay), shared with the user. You work in your own tab, which glows while you use it. ';
 const BROWSER_TOOLS = [
-  ['browser_navigate', B + 'Open a URL (or search words). Returns the start of the page text and the numbered elements on screen (use browser_snapshot for the whole page).', { url: { type: 'string' } }, ['url'], { url: z.string() }],
+  ['browser_navigate', B + 'Open a URL (or search words), or a local file (a file:// link or a path like C:\\site\\index.html: it opens straight from disk, no web server needed). Returns the start of the page text and the numbered elements on screen (use browser_snapshot for the whole page).', { url: { type: 'string' } }, ['url'], { url: z.string() }],
   ['browser_snapshot', 'Read the whole current page: all of its text plus every numbered clickable / typeable element (* marks the ones on screen). Other browser tools only return what changed and what is on screen, to save context.', {}, [], {}],
   ['browser_click', 'Click element number "ref" (from the latest browser result). Returns what changed and the elements on screen now.', { ref: { type: 'integer' } }, ['ref'], { ref: z.number().int() }],
   ['browser_type', 'Type text into element number "ref" (replaces what is there). submit=true presses Enter after. Never works on password fields: ask the user to log in themselves (browser_show).', { ref: { type: 'integer' }, text: { type: 'string' }, submit: { type: 'boolean' } }, ['ref', 'text'], { ref: z.number().int(), text: z.string(), submit: z.boolean().optional() }],
@@ -239,6 +278,32 @@ async function attachFile(ctx, input) {
   return `Attached ${path.basename(file)} (${kind === 'image' ? 'shown as a picture' : 'shown as a file card'}).`;
 }
 
+// show_mockup: a live HTML preview card in the chat; the same id again updates it in place.
+async function showMockup(ctx, input) {
+  if (!ctx.emit) throw new Error('Only the main agent of a session can show mockups; describe the design in your answer instead.');
+  const html = typeof input.html === 'string' ? input.html : '';
+  if (!html.trim()) throw new Error('html is empty: give the mockup\'s HTML (a fragment or a whole document).');
+  const bytes = Buffer.byteLength(html, 'utf8');
+  if (bytes > mockup.MAX_BYTES) throw new Error(`That mockup is ${Math.round(bytes / 1024)} KB; the limit is ${mockup.MAX_BYTES / 1024} KB. Make it smaller: shorter content, smaller or fewer data: images, SVG instead of pictures.`);
+  const title = String(input.title || '').trim().slice(0, 120) || 'Mockup';
+  if (input.id) {
+    const ev = (ctx.thread.events || []).find((e) => e.t === 'mockup' && e.id === String(input.id));
+    if (!ev) throw new Error(`There is no mockup with id ${input.id} in this session. Leave id out to make a new one.`);
+    const v = (ev.v || 1) + 1;
+    ctx.emit.update(ev.id, { t: 'mockup', title, html, v, at: Date.now() });
+    return `Updated mockup "${title}" in place (id ${ev.id}, version ${v}).`;
+  }
+  const id = ctx.uid ? ctx.uid() : crypto.randomUUID();
+  ctx.emit.add({ t: 'mockup', id, title, html, v: 1, at: Date.now() });
+  return `Showing mockup "${title}" in the chat. Its id is ${id}: call show_mockup with this id and the full new html to update it in place.`;
+}
+
+const ASK_DESC = 'Ask the user 1-4 multiple-choice questions as a card in the chat, and wait for the answers. Use it when you are blocked on a decision only they can make (an approach, a name, which of several options), not for things you can find out or sensibly default. Each question has 2-4 options (label + a short description); the user can always type their own answer instead, so do not add an "Other" option. Returns the answers.';
+const MOCKUP_PROPS = {
+  title: { type: 'string', description: 'Short name shown on the card, like "Settings page, option B".' },
+  html: { type: 'string', description: 'The whole mockup: an HTML fragment or a full document, everything inline (no network).' },
+  id: { type: 'string', description: 'Optional: the id an earlier show_mockup returned, to update that mockup in place.' },
+};
 // For the built-in agent (Anthropic API / OpenAI-style runners): JSON-schema defs + handlers.
 export function builtinDefs() {
   return [
@@ -247,9 +312,16 @@ export function builtinDefs() {
       model: { type: 'string', description: 'Optional. Defaults to the provider\'s first model.' },
       task: { type: 'string', description: 'The full task, with all context the subagent needs.' } }, required: ['provider', 'task'] } },
     { name: 'provider_usage', description: USAGE_DESC, schema: { type: 'object', properties: {} } },
+    { name: 'ask_user', description: ASK_DESC, schema: { type: 'object', properties: { questions: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'object', properties: {
+      question: { type: 'string', description: 'The full question, ending with a question mark.' },
+      header: { type: 'string', description: 'A very short label (max 12 characters).' },
+      multiSelect: { type: 'boolean', description: 'true if more than one option may be picked.' },
+      options: { type: 'array', minItems: 2, maxItems: 4, items: { type: 'object', properties: { label: { type: 'string' }, description: { type: 'string' } }, required: ['label', 'description'] } },
+    }, required: ['question', 'header', 'options'] } } }, required: ['questions'] } },
     { name: 'set_working_folder', description: WORK_DESC, schema: { type: 'object', properties: { folder: { type: 'string' } }, required: ['folder'] } },
     { name: 'attach_file', description: ATTACH_DESC, schema: { type: 'object', properties: { path: { type: 'string' }, caption: { type: 'string', description: 'Optional short line shown under it.' } }, required: ['path'] } },
-    ...[CHECKLIST_TOOL, ...BROWSER_TOOLS].map(([name, description, properties, required]) => ({ name, description, schema: { type: 'object', properties, required } })),
+    { name: 'show_mockup', description: mockup.DESC, schema: { type: 'object', properties: MOCKUP_PROPS, required: ['title', 'html'] } },
+    ...[CHECKLIST_TOOL, ...SESSION_TOOLS, ...MEMORY_TOOLS, ...BROWSER_TOOLS].map(([name, description, properties, required]) => ({ name, description, schema: { type: 'object', properties, required } })),
     ...dashboard.TOOLS.map(([name, description, properties, required]) => ({ name, description, schema: { type: 'object', properties, required } })),
   ];
 }
@@ -260,13 +332,22 @@ export function makeAgentTools(ctx) {
     run_subagent: async (input, onProgress) => runSubagent({ parent: ctx.thread, provider: input.provider, model: input.model, task: input.task,
       ask: ctx.ask, getKey: ctx.getKey, signal: ctx.signal, onRateLimit: ctx.onRateLimit, onProgress }),
     provider_usage: async () => providerUsage(),
+    ask_user: async (input) => {
+      if (!ctx.askQuestion) throw new Error('Subagents can\'t ask the user: return what you need decided in your answer instead.');
+      const a = await ctx.askQuestion(input.questions, ctx.signal);
+      if (!a) return 'The user closed the question without answering. Carry on with your best judgement, or ask in plain text.';
+      return Object.entries(a).map(([q, v]) => `${q}\n-> ${v}`).join('\n\n');
+    },
     set_working_folder: async (input) => {
       if (!ctx.setWork) throw new Error('Subagents keep their parent\'s folder');
       const r = await ctx.setWork(input.folder);
       return r.work ? `Working folder is now ${r.dir}. Run your commands from there (cd "${r.dir}").` : `Back at the project root: ${r.dir}.`;
     },
     attach_file: async (input) => attachFile(ctx, input),
+    show_mockup: async (input) => showMockup(ctx, input),
     update_checklist: async (input) => checklistText(setChecklist(ctx.thread.id, { items: input.items, advance: input.advance === true })),
+    ...sessionHandlers(ctx),
+    ...memoryHandlers(),
     ...BROWSER_RUN,
     ...dashboard.RUN,
   };
@@ -292,7 +373,8 @@ export function makeAgentTools(ctx) {
           tool('provider_usage', USAGE_DESC, {}, wrap('provider_usage')),
           tool('set_working_folder', WORK_DESC, { folder: z.string() }, wrap('set_working_folder')),
           tool('attach_file', ATTACH_DESC, { path: z.string(), caption: z.string().optional() }, wrap('attach_file')),
-          ...[CHECKLIST_TOOL, ...BROWSER_TOOLS].map(([name, desc, , , shape]) => tool(name, desc, shape, wrap(name))),
+          tool('show_mockup', mockup.DESC, { title: z.string().describe(MOCKUP_PROPS.title.description), html: z.string().describe(MOCKUP_PROPS.html.description), id: z.string().optional().describe(MOCKUP_PROPS.id.description) }, wrap('show_mockup')),
+          ...[CHECKLIST_TOOL, ...SESSION_TOOLS, ...MEMORY_TOOLS, ...BROWSER_TOOLS].map(([name, desc, , , shape]) => tool(name, desc, shape, wrap(name))),
           ...dashboard.TOOLS.map(([name, desc, , , shape]) => tool(name, desc, shape, wrap(name))),
           tool('overview_screenshot', 'See the user\'s Overview page as a picture (drawn off-screen at desktop width, the whole page top to bottom), to check a layout you built.', {}, async () => {
             try { const r = await overviewShot(); return { content: [{ type: 'image', data: r.jpeg, mimeType: 'image/jpeg' }, ...(r.cut ? [{ type: 'text', text: 'The page is taller than 4000 px; the picture stops there.' }] : [])] }; }

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { summarize } from '../tools.js';
+import { lightInput } from '../mockup.js';
 import { claudeExe, claudeExePath } from '../claude-bin.js';
 import { app, nativeImage } from 'electron';
 import { spawn } from 'node:child_process';
@@ -19,22 +20,26 @@ export const MODELS = [
   { id: 'claude-fable-5-2', label: 'Fable 5.2' },
 ];
 
-const NICE = { mcp__ike__run_subagent: 'Subagent', mcp__ike__provider_usage: 'Provider usage', mcp__ike__set_working_folder: 'Folder', mcp__ike__attach_file: 'Attach', mcp__ike__update_checklist: 'Checklist' };
+const NICE = { mcp__ike__run_subagent: 'Subagent', mcp__ike__provider_usage: 'Provider usage', mcp__ike__set_working_folder: 'Folder', mcp__ike__attach_file: 'Attach', mcp__ike__show_mockup: 'Mockup', mcp__ike__update_checklist: 'Checklist' };
 // Hearth's own tools read as words ("Overview · set order"), other MCP tools as "server · tool".
 const niceName = (n) => {
   if (NICE[n]) return NICE[n];
   if (n.startsWith('mcp__ike__browser_')) return 'Browser · ' + n.slice(18).replace(/_/g, ' ');
+  if (/^mcp__ike__sessions?_/.test(n)) return 'Sessions · ' + n.replace(/^mcp__ike__sessions?_/, '').replace(/_/g, ' ');
   if (n.startsWith('mcp__ike__overview_')) return 'Overview · ' + n.slice(19).replace(/_/g, ' ');
   const m = /^mcp__(.+?)__(.+)$/.exec(n);
   return m ? `${m[1]} · ${m[2].replace(/_/g, ' ')}` : n;
 };
 // Paths inside the project read shorter without the project folder in front.
 const shortPaths = (s, root) => (root && typeof s === 'string' ? s.split(root.replace(/[\\/]+$/, '') + '\\').join('').split(root.replace(/[\\/]+$/, '') + '/').join('') : s);
-const PERM = { supervised: 'default', edits: 'acceptEdits', full: 'bypassPermissions' };
+// Full access runs in 'default' mode with every call allowed in canUseTool below: bypassPermissions would
+// skip canUseTool, and with it the question cards (AskUserQuestion).
+const PERM = { supervised: 'default', edits: 'acceptEdits', full: 'default' };
 
 export function detect() {
-  const signedIn = fs.existsSync(path.join(os.homedir(), '.claude', '.credentials.json'));
-  return { installed: true, signedIn, detail: signedIn ? 'Signed in with your Claude account' : 'Not signed in: run "claude" once and /login' };
+  const installed = !app.isPackaged || !!claudeExePath();
+  const signedIn = installed && (fs.existsSync(path.join(os.homedir(), '.claude', '.credentials.json')) || !!process.env.CLAUDE_CODE_OAUTH_TOKEN);
+  return { installed, signedIn, detail: !installed ? 'Not installed on this PC' : signedIn ? 'Signed in with your Claude account' : 'Not signed in yet' };
 }
 
 function toolText(content) {
@@ -125,14 +130,14 @@ function tokensOf(mu) {
   return { input, output };
 }
 
-export async function run({ thread, text, files, emit, ask, signal, onRateLimit, uid, agentTools, extras, onInput, onContext, onCommands }) {
+export async function run({ thread, text, files, emit, ask, askQuestion, signal, onRateLimit, uid, agentTools, extras, onInput, onContext, onCommands }) {
   const ac = new AbortController();
   let cliPid = 0;
   const input = inputChannel(claudeCodeContent(text, files));
   onInput?.((more, moreFiles) => input.push(claudeCodeContent(more, moreFiles)));
   signal.addEventListener('abort', () => { input.close(); if (cliPid) killTree(cliPid); ac.abort(); });
   const mode = PERM[thread.perm] || 'default';
-  if (app.isPackaged && !claudeExePath()) throw new Error("Claude Code isn't on this PC any more (Windows security may have removed Hearth's copy). Install it in PowerShell with: irm https://claude.ai/install.ps1 | iex   then run claude and type /login. Hearth picks it up by itself.");
+  if (app.isPackaged && !claudeExePath()) throw new Error("Claude Code isn't installed on this PC. Install it from Settings > Providers (Install Claude Code), then sign in. Hearth picks it up by itself.");
 
   const q = query({
     prompt: input,
@@ -154,10 +159,17 @@ export async function run({ thread, text, files, emit, ask, signal, onRateLimit,
         if (signal.aborted) killTree(child.pid);
         return child;
       },
-      ...(agentTools ? { mcpServers: { ike: agentTools.mcp() }, allowedTools: ['run_subagent', 'provider_usage', 'update_checklist', 'browser_navigate', 'browser_snapshot', 'browser_scroll', 'browser_back', 'browser_show', 'browser_screenshot', 'browser_find', 'browser_wait_for', 'browser_hover', 'browser_tabs', 'browser_new_tab', 'browser_switch_tab', 'browser_close', 'overview_get', 'overview_screenshot', 'overview_check_now', 'set_working_folder', 'attach_file'].map((n) => 'mcp__ike__' + n) } : {}),
+      ...(agentTools ? { mcpServers: { ike: agentTools.mcp() }, allowedTools: ['run_subagent', 'provider_usage', 'update_checklist', 'browser_navigate', 'browser_snapshot', 'browser_scroll', 'browser_back', 'browser_show', 'browser_screenshot', 'browser_find', 'browser_wait_for', 'browser_hover', 'browser_tabs', 'browser_new_tab', 'browser_switch_tab', 'browser_close', 'overview_get', 'overview_screenshot', 'overview_check_now', 'set_working_folder', 'attach_file', 'show_mockup'].map((n) => 'mcp__ike__' + n) } : {}),
       canUseTool: async (toolName, input, opts) => {
         // Reading the files the user attached to this thread never needs asking.
         if (toolName === 'Read' && typeof input?.file_path === 'string' && isUpload(thread.id, input.file_path)) return { behavior: 'allow' };
+        // Claude's questions show as a card you answer in the chat.
+        if (toolName === 'AskUserQuestion' && askQuestion) {
+          const answers = await askQuestion(input?.questions, opts.signal);
+          if (!answers) return { behavior: 'deny', message: 'The user closed the question without answering. Carry on with your best judgement, or ask in plain text.' };
+          return { behavior: 'allow', updatedInput: { ...input, answers } };
+        }
+        if (thread.perm === 'full') return { behavior: 'allow' };
         const answer = await ask({ tool: toolName, summary: summarize(toolName, input), input }, opts.signal);
         if (answer === 'deny') return { behavior: 'deny', message: 'The user said no to this.' };
         return { behavior: 'allow', updatedPermissions: answer === 'always' ? opts.suggestions : undefined };
@@ -208,7 +220,7 @@ export async function run({ thread, text, files, emit, ask, signal, onRateLimit,
         } else if (b.type === 'tool_use') {
           const id = uid();
           tools.set(b.id, id);
-          emit.add({ t: 'tool', id, name: niceName(b.name), summary: b.name === 'mcp__ike__run_subagent' ? `${b.input.provider}${b.input.model ? ' · ' + b.input.model : ''}: ${String(b.input.task || '').slice(0, 140)}` : shortPaths(summarize(b.name, b.input), thread.cwd), input: b.input, status: 'running' });
+          emit.add({ t: 'tool', id, name: niceName(b.name), summary: b.name === 'mcp__ike__run_subagent' ? `${b.input.provider}${b.input.model ? ' · ' + b.input.model : ''}: ${String(b.input.task || '').slice(0, 140)}` : shortPaths(summarize(b.name, b.input), thread.cwd), input: lightInput(b.name, b.input), status: 'running' });
         }
       }
     } else if (m.type === 'user') {

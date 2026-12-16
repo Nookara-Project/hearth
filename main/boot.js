@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { mainWindowOptions } from './window-opts.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-protocol.registerSchemesAsPrivileged([{ scheme: 'ikewidget', privileges: { standard: true, secure: true } }]); // used by main.js
+protocol.registerSchemesAsPrivileged([{ scheme: 'ikewidget', privileges: { standard: true, secure: true } }, { scheme: 'ikemockup', privileges: { standard: true, secure: true } }]); // used by main.js
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required'); // popup sounds, setup music
 if (!app.requestSingleInstanceLock()) { app.quit(); }
 else {

@@ -2,6 +2,9 @@
 // and turns its JSONL events into thread events. codex exec can't stop for an
 // OK mid-run, so the permission mode picks its sandbox instead:
 //   supervised = read-only, edits = workspace-write, full = no sandbox.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import readline from 'node:readline';
 import { killTree } from '../proc-kill.js';
@@ -20,6 +23,13 @@ const IS_WIN = process.platform === 'win32';
 // argument passed is fixed or checked against a strict pattern first.
 const launch = (args) => (IS_WIN ? [process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'codex', ...args]] : ['codex', args]);
 
+// Codex keeps its login in ~/.codex/auth.json (or $CODEX_HOME); an OpenAI key in the environment works too.
+function codexSignedIn() {
+  if (process.env.OPENAI_API_KEY) return true;
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  try { return fs.statSync(path.join(home, 'auth.json')).size > 2; } catch { return false; }
+}
+
 // Runs "codex --version" in the background (it can take seconds through npm's shim); never blocks the window.
 let det = null, last = { installed: false, signedIn: false, detail: 'Checking...' };
 export function detect() {
@@ -28,7 +38,7 @@ export function detect() {
     const [cmd, a] = launch(['--version']);
     execFile(cmd, a, { timeout: 8000, windowsHide: true }, (err, out) => resolve(last = err
       ? { installed: false, signedIn: false, detail: 'Not installed: npm i -g @openai/codex, then codex login' }
-      : { installed: true, signedIn: null, detail: String(out).trim() }));
+      : { installed: true, signedIn: codexSignedIn(), detail: codexSignedIn() ? String(out).trim() : 'Not signed in: codex login' }));
   });
   det = { at: Date.now(), p };
   return p;

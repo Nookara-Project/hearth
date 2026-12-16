@@ -1,6 +1,6 @@
 {
   "name": "ike-desktop",
-  "version": "0.3.16",
+  "version": "0.3.23",
   "description": "Hearth: an AI coding app with an Overview your agents build.",
   "main": "main/boot.js",
   "scripts": {
@@ -9,7 +9,8 @@
     "start": "electron .",
     "check": "node scripts/check.mjs",
     "dist": "vite build && node installer/build.mjs stub && electron-builder --win nsis",
-    "installer": "node installer/build.mjs"
+    "installer": "node installer/build.mjs",
+    "cloud": "node scripts/build-cloud.mjs"
   },
   "author": "Ikelene",
   "license": "AGPL-3.0-only",
@@ -52,10 +53,12 @@
       "main/**",
       "dist/**",
       "package.json",
-      "!**/*.map"
+      "!**/*.map",
+      "!node_modules/@anthropic-ai/claude-agent-sdk-*/**",
+      "!cli/**",
+      "!cloud/**"
     ],
     "asarUnpack": [
-      "node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/**",
       "node_modules/@anthropic-ai/claude-agent-sdk/**",
       "main/*.ps1"
     ],

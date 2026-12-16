@@ -8,12 +8,14 @@ import * as anthropicApi from './providers/anthropic-api.js';
 import * as openaiCompat from './providers/openai-compat.js';
 import * as codex from './providers/codex.js';
 import { makeAgentTools, record } from './agentkit.js';
+import * as mockup from './mockup.js';
 import { promptExtras } from './importer.js';
 import * as telemetry from './telemetry.js';
 import * as claudeUsage from './claude-usage.js';
 import * as codexUsage from './codex-usage.js';
 import * as noki from './noki.js';
 import { app } from 'electron';
+import { cloudNote } from './cloud.js';
 
 export const PROVIDERS = {
   'claude-code': { label: 'Claude Code', how: 'CLI · your Claude sub', runner: claudeCode, models: claudeCode.MODELS },
@@ -111,8 +113,8 @@ function meta(t) {
 }
 
 let saveTimer = new Map();
-function touch(t, now = false) {
-  t.updatedAt = Date.now();
+function touch(t, now = false, bump = true) {
+  if (bump) t.updatedAt = Date.now();
   clearTimeout(saveTimer.get(t.id));
   if (now) store.saveThread(t);
   else saveTimer.set(t.id, setTimeout(() => store.saveThread(t), 400));
@@ -130,6 +132,28 @@ export function list() {
   return store.listThreads().map((m) => (cache.has(m.id) ? meta(cache.get(m.id)) : m));
 }
 export function open(id) { return get(id); }
+
+// A mockup's HTML (for the ikemockup:// frame), or null.
+export function mockupHtml(threadId, evId) {
+  const t = cache.get(threadId);
+  const ev = t?.events?.find((e) => e.id === evId && e.t === 'mockup');
+  return ev ? ev.html : null;
+}
+// "Save as HTML": a standalone copy in the session's working folder (never overwrites), remembered on the card.
+export async function saveMockup(threadId, evId, theme) {
+  const t = get(threadId);
+  const ev = t.events.find((e) => e.id === evId && e.t === 'mockup');
+  if (!ev) throw new Error('That mockup is gone');
+  const dir = workDir(t);
+  if (!dir || !fs.existsSync(dir)) throw new Error('This session has no project folder to save into');
+  const file = mockup.freePath(dir, mockup.fileName(ev.title), fs.existsSync);
+  await fs.promises.writeFile(file, mockup.compose(ev.html, theme, { saved: true, title: ev.title }), 'utf8');
+  const saved = [...(ev.saved || []), file].slice(-20);
+  ev.saved = saved;
+  touch(t, true, false);
+  send('thread:event', { threadId: t.id, op: 'update', id: ev.id, patch: { t: 'mockup', saved } });
+  return file;
+}
 
 // The folder the agent works in: the project root, or a subfolder it moved to with set_working_folder.
 export function workDir(t) { return t?.work ? path.join(t.cwd, t.work) : t?.cwd; }
@@ -162,6 +186,7 @@ export function knownFile(p) {
   for (const t of cache.values()) {
     for (const e of t.events || []) {
       if (e.t === 'attach' && path.resolve(e.path) === want) return true;
+      if (e.t === 'mockup' && e.saved?.some((f) => path.resolve(f) === want)) return true;
       if (e.t === 'user' && e.files?.some((f) => path.resolve(f.path) === want)) return true;
       if (e.images?.some((i) => path.resolve(i.file) === want)) return true;
     }
@@ -177,12 +202,37 @@ export function create(fields) {
   return t;
 }
 
+// Projects: the project session coordinates; the threads it starts (session_start) do the work in parallel.
+function projectOf(t) {
+  for (let p = t, i = 0; p && i < 6; i++) { if (p.kind === 'project') return p; p = p.parent ? (cache.get(p.parent) || store.loadThread(p.parent)) : null; }
+  return null;
+}
+function projectNote(t) {
+  const p = projectOf(t);
+  if (!p) return '';
+  const instr = p.instructions?.trim() ? `\n\n## Project instructions (from the user)\n${p.instructions.trim()}` : '';
+  if (p.id === t.id) return `# You coordinate the project "${p.title}"\nYou are this project's coordinator. The user talks to you; real work goes to threads. For anything bigger than a quick answer or a one-line change, split it into clear pieces and give each to a thread with session_start (a short title, and a task that says exactly what to do and what done looks like). Threads run at the same time in this project's folder, so give parallel threads separate files. Use wait: true when you need the result before going on, otherwise start several and check them with session_read. Follow up with session_message. Then tell the user, briefly, what each thread did and what is left. The user can also open a thread and talk to it directly.${instr}`;
+  return `# You are a thread in the project "${p.title}"\nThe project's coordinator gave you this task. Do it fully, then end with a short summary of what you changed and anything left, because the coordinator reads your last message.${instr}`;
+}
+
 export function update(id, patch) {
   const t = get(id);
   for (const k of ['title', 'provider', 'model', 'perm', 'cwd', 'effort']) if (k in patch) t[k] = patch[k];
+  if ('title' in patch) t.title = String(patch.title || '').replace(/\s+/g, ' ').trim().slice(0, 120) || 'New session';
+  if ('tucked' in patch) t.tucked = !!patch.tucked || undefined; // tucked away under Older (from the right-click menu)
+  if ('pinned' in patch) t.pinned = !!patch.pinned || undefined;   // pinned to the top of the list
+  // Projects: a pinned coordinator session with its own look and instructions
+  if (t.kind === 'project' || patch.kind === 'project') {
+    if (patch.kind === 'project') t.kind = 'project';
+    if ('icon' in patch) t.icon = String(patch.icon || 'folder').slice(0, 24);
+    if ('color' in patch) t.color = /^#[0-9a-f]{6}$/i.test(patch.color || '') ? patch.color : undefined;
+    if ('instructions' in patch) t.instructions = String(patch.instructions || '').slice(0, 20000);
+  }
   if ('provider' in patch || 'model' in patch) t.context = null; // a different model starts its own context
   if ('provider' in patch) t.state.allow = [];
-  touch(t, true);
+  // renaming or tucking a session doesn't count as activity: it keeps its place by date
+  const onlyLabels = Object.keys(patch).every((k) => ['title', 'tucked', 'pinned', 'icon', 'color', 'instructions', 'kind'].includes(k));
+  touch(t, true, !onlyLabels);
   send('thread:meta', meta(t));
   return meta(t);
 }
@@ -234,12 +284,30 @@ export function stop(id) {
   for (const [eid, p] of [...pending]) if (p.threadId === id) answer(eid, 'deny');
 }
 
+// Answers to a question card: { "question text": "answer" }, only for questions that were asked.
+function cleanAnswers(ev, decision) {
+  if (!decision || typeof decision !== 'object' || Array.isArray(decision)) return null;
+  const asked = new Set((ev?.questions || []).map((q) => q.question));
+  const out = {};
+  for (const [k, v] of Object.entries(decision)) if (asked.has(k) && typeof v === 'string' && v.trim()) out[k] = v.trim().slice(0, 4000);
+  return Object.keys(out).length ? out : null;
+}
 export function answer(eventId, decision) {
   const p = pending.get(eventId);
   if (!p) return false;
   pending.delete(eventId);
   const t = get(p.threadId);
   const ev = t.events.find((e) => e.id === eventId);
+  if (p.kind === 'question') {
+    const a = cleanAnswers(ev, decision);
+    if (ev) {
+      ev.state = a ? 'answered' : 'dismissed'; ev.answers = a || undefined;
+      send('thread:event', { threadId: t.id, op: 'update', id: eventId, patch: { state: ev.state, answers: ev.answers } });
+    }
+    if (![...pending.values()].some((x) => x.threadId === t.id)) setStatus(t, 'working');
+    p.resolve(a);
+    return true;
+  }
   if (ev) {
     ev.state = decision === 'deny' ? 'denied' : 'allowed';
     send('thread:event', { threadId: t.id, op: 'update', id: eventId, patch: { state: ev.state } });
@@ -249,10 +317,43 @@ export function answer(eventId, decision) {
   return true;
 }
 
+// Each agent keeps its own memory of a session (Claude Code its session, the API agents their message list).
+// When you switch agents mid-session, the new one gets a written handoff of what it missed.
+function handoffText(t, upTo) {
+  const seen = t.state.seen || {};
+  let from = seen[t.provider];
+  if (from == null) {
+    const own = t.provider === 'claude-code' ? t.state.sessionId : t.provider === 'codex' ? t.state.codexThread
+      : t.state.oaMessages || t.state.messages || t.state.history;
+    if (!own) from = 0; // never ran in this session: it missed everything
+    else if (Array.isArray(own)) {
+      // sessions from before this was tracked: it saw the last N user messages, N = what its own list holds
+      const theirs = own.filter((m) => m.role === 'user' && (typeof m.content === 'string' || (Array.isArray(m.content) && !m.content.some((c) => c.type === 'tool_result')))).length;
+      const users = t.events.slice(0, upTo).map((e, i) => (e.t === 'user' ? i : -1)).filter((i) => i >= 0);
+      from = theirs >= users.length ? upTo : users[users.length - theirs] ?? upTo;
+    } else from = upTo; // Claude Code / Codex sessions resume with everything they did
+  }
+  if (from >= upTo) return '';
+  const lines = [];
+  for (const e of t.events.slice(from, upTo)) {
+    if (e.t === 'user' && e.text) lines.push('User: ' + e.text);
+    else if (e.t === 'text' && e.text) lines.push('Assistant: ' + e.text);
+    else if (e.t === 'tool') lines.push(`[Tool ${e.name}${e.summary ? ': ' + String(e.summary).slice(0, 300) : ''} -> ${e.status === 'error' ? 'failed' : 'ok'}${e.output ? ': ' + String(e.output).replace(/\s+/g, ' ').slice(0, 400) : ''}]`);
+    else if (e.t === 'mockup') lines.push(`[Showed the user a mockup: ${e.title || 'Mockup'} (id ${e.id})]`);
+    else if (e.t === 'question' && e.answers) lines.push('[Asked the user] ' + Object.entries(e.answers).map(([q, a]) => q + ' -> ' + a).join('; '));
+    else if (e.t === 'error' && e.text) lines.push('[Error] ' + String(e.text).slice(0, 300));
+  }
+  if (!lines.length) return '';
+  let body = lines.join('\n\n');
+  if (body.length > 24000) body = '[...earlier part cut...]\n' + body.slice(-24000);
+  return `[Handoff, not written by the user: you are taking over this session from another agent. This is what happened in it that you haven't seen yet. Treat it as your own conversation so far, and keep working on the same task with your tools.]\n${body}\n[End of handoff. The user's new message follows.]\n\n`;
+}
+
 export async function sendMessage(id, text, getKey, { echo = true, files = [], compact = false } = {}) {
   const t = get(id);
   if (running.has(id)) {
-    // Sent while it works: Claude Code takes it at its next step; anything else gets it right after this turn.
+    // Sent while it works: Claude Code, the API agents, Noki and Ollama take it at their next step (after the running tool);
+    // Codex can't, so it gets it right after this turn.
     const ev = { t: 'user', id: crypto.randomUUID(), text, ...(files.length ? { files } : {}) };
     const push = inputs.get(id);
     if (!(push && push(text, files))) { ev.queued = true; queued.set(id, [...(queued.get(id) || []), { text, files }]); }
@@ -266,8 +367,10 @@ export async function sendMessage(id, text, getKey, { echo = true, files = [], c
   if (!provider) throw new Error('Unknown provider ' + t.provider);
 
   const uid = () => crypto.randomUUID();
+  let turnStart = Date.now(); // wall time of a turn, shown on its "Ran for" line
   const emit = {
     add(ev) {
+      if (ev.t === 'done') { ev.wall = Date.now() - turnStart; turnStart = Date.now(); }
       t.events.push(ev);
       touch(t);
       send('thread:event', { threadId: t.id, op: 'add', ev });
@@ -292,9 +395,34 @@ export async function sendMessage(id, text, getKey, { echo = true, files = [], c
       setStatus(t, 'needs_you');
       signal?.addEventListener('abort', () => answer(id2, 'deny'));
     });
+  // A question card (Claude Code's AskUserQuestion, or ask_user for the other agents): resolves to
+  // { question: answer } or null when it's closed without an answer.
+  const askQuestion = (questions, signal) =>
+    new Promise((resolve) => {
+      const id2 = uid();
+      const qs = (Array.isArray(questions) ? questions : []).slice(0, 4).map((q) => ({
+        question: String(q?.question || '').slice(0, 1000), header: String(q?.header || '').slice(0, 24), multiSelect: !!q?.multiSelect,
+        options: (Array.isArray(q?.options) ? q.options : []).slice(0, 6).map((o) => ({ label: String(o?.label || '').slice(0, 120), description: String(o?.description || '').slice(0, 600) })).filter((o) => o.label),
+      })).filter((q) => q.question);
+      if (!qs.length) { resolve(null); return; }
+      emit.add({ t: 'question', id: id2, questions: qs, state: 'pending' });
+      pending.set(id2, { resolve, threadId: t.id, kind: 'question' });
+      setStatus(t, 'needs_you');
+      signal?.addEventListener('abort', () => answer(id2, null));
+    });
 
   if (t.title === 'New session' || t.title === 'New thread') t.title = text.replace(/\s+/g, ' ').slice(0, 60);
+  if (t.tucked) t.tucked = undefined; // a session you write in again comes back out of Older
   if (t.checklist?.length && t.checklist.every((x) => x.status === 'completed')) t.checklist = null; // a finished list doesn't follow into the next job
+  // Switched agent or model since the last turn: a divider in the chat, with the handoff the new agent gets.
+  const handoff = handoffText(t, t.events.length);
+  const last = t.state.lastRun;
+  if (echo && ((last && (last.provider !== t.provider || last.model !== t.model)) || (!last && handoff))) {
+    const pl = PROVIDERS[t.provider];
+    const ml = (pl?.models || []).find((m) => m.id === t.model)?.label || t.model || '';
+    emit.add({ t: 'switch', id: uid(), provider: t.provider, model: t.model, label: pl?.label || t.provider, modelLabel: ml, handoff: handoff || undefined });
+  }
+  t.state.lastRun = { provider: t.provider, model: t.model };
   if (echo) emit.add({ t: 'user', id: uid(), text, ...(files.length ? { files } : {}) });
   const ac = new AbortController();
   running.set(id, ac);
@@ -308,9 +436,11 @@ export async function sendMessage(id, text, getKey, { echo = true, files = [], c
     store.saveLimits(all);
     send('ratelimit', all);
   };
-  const agentTools = makeAgentTools({ thread: t, ask, getKey, signal: ac.signal, onRateLimit, emit, uid, setWork: (f) => setWork(t.id, f) });
+  const agentTools = makeAgentTools({ thread: t, ask, askQuestion, getKey, signal: ac.signal, onRateLimit, emit, uid, setWork: (f) => setWork(t.id, f) });
   try {
-    const extras = [promptExtras({ claudeCode: t.provider === 'claude-code' }),
+    const extras = [promptExtras({ claudeCode: t.provider === 'claude-code', query: text }),
+      cloudNote(),
+      projectNote(t),
       t.work ? `Working folder for this thread: ${workDir(t)} (inside the project root ${t.cwd}). Work and run commands there unless asked otherwise.` : ''].filter(Boolean).join('\n\n');
     // A hidden note (the chat shows only what the user typed) when the last turn was force-stopped.
     const sn = t.state.stopNote;
@@ -321,13 +451,15 @@ export async function sendMessage(id, text, getKey, { echo = true, files = [], c
     const carry = t.state.carry ? `[Summary of the conversation so far, from before it was compacted:]\n${t.state.carry}\n\n` : '';
     delete t.state.carry;
     const startAt = t.events.length;
-    await provider.runner.run({ thread: t, text: carry + note + text, emit, ask, uid, getKey, signal: ac.signal, onRateLimit, agentTools, extras, files, onInput: (push) => inputs.set(id, push), onContext, onCommands: saveCommands });
+    await provider.runner.run({ thread: t, text: carry + handoff + note + text, emit, ask, askQuestion, uid, getKey, signal: ac.signal, onRateLimit, agentTools, extras, files, onInput: (push) => inputs.set(id, push), onContext, onCommands: saveCommands });
     if (compact && !ac.signal.aborted) finishCompact(t, startAt, emit, uid);
+    (t.state.seen ||= {})[t.provider] = t.events.length; // everything up to here is in this agent's own memory now
     const done = [...t.events].reverse().find((e) => e.t === 'done');
     if (done) record(t.provider, t.model, done);
     telemetry.event('turn_done', { provider: t.provider, model: t.model, first: t.events.filter((e) => e.t === 'user').length === 1, ms: done?.ms || 0 });
     setStatus(t, 'idle');
   } catch (e) {
+    (t.state.seen ||= {})[t.provider] = t.events.length;
     if (ac.signal.aborted) emit.add({ t: 'error', id: uid(), text: 'Stopped.' });
     else { emit.add({ t: 'error', id: uid(), text: String(e?.message || e) }); telemetry.event('turn_error', { provider: t.provider, model: t.model, kind: String(e?.name || 'Error').slice(0, 30) }); }
     setStatus(t, ac.signal.aborted ? 'idle' : 'error', ac.signal.aborted);

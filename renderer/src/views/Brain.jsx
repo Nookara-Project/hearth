@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import Icon from '../icons.jsx';
 import { Switch } from './Notifications.jsx';
+import { CloudMemoriesRow } from '../cloud-memories.jsx';
 
 const ago = (ts) => {
   const m = Math.round((Date.now() - ts) / 60000);
@@ -105,7 +106,9 @@ export function BrainSection() {
 
       <div className="card nrow-card">
         <div className="kicker" style={{ marginBottom: 4 }}>Memories · {brain.memories.length}</div>
+        <CloudMemoriesRow Switch={Switch} />
         <div className="nrow"><div><b>Give memories to agents</b></div><Switch on={brain.memoriesOn} onChange={(v) => save({ memoriesOn: v })} label="Give memories to agents" /></div>
+        <div className="nrow"><div><b>Use Claude Code's memory files</b><span>Agents here can also read the memories Claude Code saved on this PC (~/.claude), no import needed. The best matches for each message are sent along with it.</span></div><Switch on={brain.claudeMemories !== false} onChange={(v) => save({ claudeMemories: v })} label="Use Claude Code's memory files" /></div>
         <div className="nrow"><div><b>Also to Claude Code threads</b><span>Off by default: Claude Code reads its own memory for the project you're in.</span></div><Switch on={brain.memoriesForClaudeCode} onChange={(v) => save({ memoriesForClaudeCode: v })} label="Also to Claude Code" /></div>
         {brain.memories.map((m) => (
           <div className="nrow small" key={m.id}><div><b>{m.name}</b><span>{m.description}</span></div>

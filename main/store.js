@@ -42,6 +42,8 @@ export const DEFAULT_SETTINGS = {
   launcherModel: 'claude-haiku-5-5',
   threadsOlderDays: 3,          // Code thread list: threads untouched this many days fold into "Older"
   rightPane: 'auto',            // Code side panel: auto (only with a diff or commands) | open | closed
+  cloudMemories: null,          // Cloud Memories: null = not asked yet (a popup asks once signed in), true = synced to the Nookara account, false = this device only
+  cloudClaudeMemories: true,    // with Cloud Memories, also share what Claude Code remembers on this device
   remoteControl: false,         // Settings > Remote control: lets ai.nookara.cc (signed in as you) drive threads on this PC. Off until you turn it on; never synced.
   remoteUser: '',               // the Nookara account that turned it on (a different account starts with it off)
   remotePrompted: false,        // the one-time offer after sign-in was answered
@@ -50,7 +52,7 @@ export const DEFAULT_SETTINGS = {
   closeToTray: true,
   setupDone: false,
   autoProjectCards: true,      // a thread in a new folder adds a project card to the Overview            // closing the window keeps the app (and its popups) running
-  overlayCorner: 'bottom-right', // Settings > Notifications > Working overlay: off | top-left | top-right | bottom-left | bottom-right
+  overlayCorner: 'top-right',   // Settings > Notifications > Working overlay: off | top-left | top-right | bottom-left | bottom-right
   overlayHideFocused: true,      // ...and hide it while Hearth itself is the active window
   notify: {
     enabled: true,
@@ -87,7 +89,7 @@ export function setSettings(patch) {
 }
 
 // ---- secrets ----
-const SECRET_NAMES = ['anthropic', 'openai', 'openrouter', 'nkai'];
+const SECRET_NAMES = ['anthropic', 'openai', 'openrouter', 'nkai', 'claudeToken'];
 const secretsFile = () => path.join(dir(), 'secrets.json');
 
 export function setSecret(name, value) {

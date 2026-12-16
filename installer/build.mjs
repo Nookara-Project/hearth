@@ -1,6 +1,7 @@
 // Builds release/Hearth-Installer.exe: the custom installer window (Setup.cs + ui.xaml,
-// compiled with the C# compiler that ships with Windows) with the normal electron-builder
-// setup appended after it. Run `npm run dist` first, then `npm run installer`.
+// compiled with the C# compiler that ships with Windows). By default it's a small web installer that
+// downloads the newest setup from cdn.nookara.cc; `node installer/build.mjs full` appends the normal
+// electron-builder setup after it instead (an offline installer). Run `npm run dist` first.
 // `node installer/build.mjs stub` only builds the window without a payload, as build/uninstaller/
 // Hearth Uninstall.exe: npm run dist ships it in resources\ and points Windows' uninstall entry at it.
 import { execFileSync } from 'node:child_process';
@@ -15,8 +16,9 @@ const { version } = JSON.parse(fs.readFileSync(rel('package.json'), 'utf8'));
 const fw = path.join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319');
 const csc = path.join(fw, 'csc.exe');
 const stubOnly = process.argv[2] === 'stub';
+const full = process.argv[2] === 'full';
 const setup = rel('release', `Hearth-Setup-${version}.exe`);
-if (!stubOnly && !fs.existsSync(setup)) throw new Error(`missing ${setup}: run npm run dist first`);
+if (full && !fs.existsSync(setup)) throw new Error(`missing ${setup}: run npm run dist first`);
 
 const obj = rel(stubOnly ? 'build' : 'release', stubOnly ? 'uninstaller-obj' : 'installer-obj');
 fs.mkdirSync(obj, { recursive: true });
@@ -75,14 +77,16 @@ const out = rel('release', 'Hearth-Installer.exe');
 const meta = Buffer.from(`${version}|${unpacked}`, 'utf8');
 const tail = Buffer.alloc(20);
 tail.writeInt32LE(meta.length, 0);
-tail.writeBigInt64LE(BigInt(fs.statSync(setup).size), 4);
+tail.writeBigInt64LE(BigInt(full ? fs.statSync(setup).size : 0), 4); // 0 = web installer: no setup inside
 tail.write('IKEPAYLD', 12, 'ascii');
 const fd = fs.openSync(out, 'w');
 fs.writeSync(fd, fs.readFileSync(stub));
-const inFd = fs.openSync(setup, 'r');
-const buf = Buffer.alloc(8 << 20);
-for (let n; (n = fs.readSync(inFd, buf, 0, buf.length, null)) > 0;) fs.writeSync(fd, buf, 0, n);
-fs.closeSync(inFd);
+if (full) {
+  const inFd = fs.openSync(setup, 'r');
+  const buf = Buffer.alloc(8 << 20);
+  for (let n; (n = fs.readSync(inFd, buf, 0, buf.length, null)) > 0;) fs.writeSync(fd, buf, 0, n);
+  fs.closeSync(inFd);
+}
 fs.writeSync(fd, meta);
 fs.writeSync(fd, tail);
 fs.closeSync(fd);

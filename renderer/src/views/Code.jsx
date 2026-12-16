@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react';
 import Icon from '../icons.jsx';
 import ProviderIcon from '../provider-icons.jsx';
 import StartScreen from './StartScreen.jsx';
@@ -7,7 +7,9 @@ import { useAttachments, AttachButton, AttachChips, sizeText as attSize } from '
 import { useMe, Avatar, UserMenuItems, useDismiss } from '../usermenu.jsx';
 import Dropdown, { PERMS, permOptions } from '../dropdown.jsx';
 import { EffortSlider, ContextMeter, useSlash, useClaudeCommands, parseSlash, HEARTH_COMMANDS, fmtCost, fmtTok, effortLevels } from '../composer-extras.jsx';
-import AgentLoader, { ActivityText } from '../agent-loader.jsx';
+import AgentLoader, { ActivityText, activityOf } from '../agent-loader.jsx';
+import { Mockup } from '../mockup.jsx';
+import { ProjectBadge, ProjectDialog } from '../projects.jsx';
 
 function ago(ts) {
   const s = (Date.now() - ts) / 1000;
@@ -27,6 +29,14 @@ const previews = new Map();
 const preview = (file) => { if (!previews.has(file)) previews.set(file, window.ike.filePreview(file).catch(() => ({ error: true }))); return previews.get(file); };
 
 // +12 -3, in green and red.
+// 83000 -> "1 m 23 s", 4200 -> "4 s", 3725000 -> "1 h 2 m"
+function ranFor(ms) {
+  const s = Math.max(1, Math.round(ms / 1000));
+  if (s < 60) return s + ' s';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + ' m ' + (s % 60) + ' s';
+  return Math.floor(m / 60) + ' h ' + (m % 60) + ' m';
+}
 function DiffCount({ d }) {
   if (!d || (!d.add && !d.del)) return null;
   return <span className="dcount" title={`${d.add} lines added, ${d.del} removed`}>{d.add > 0 && <span className="a">+{d.add}</span>}{d.del > 0 && <span className="d">-{d.del}</span>}</span>;
@@ -37,9 +47,17 @@ const dotFor = (s) => ({ working: 'accent', needs_you: 'warn', error: 'down' }[s
 // own short opacity + blur-to-clear animation (class "nt"), and the wrapper goes
 // away again once the chunk has settled. Only the text that just arrived is ever
 // wrapped, so old messages are never touched and selection works once it settles.
-const FADE_MS = 450;
-const reduceMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-let fadeSeq = 0;
+const FADE_MS = 700; // longest a chunk's words take to settle (stagger up to ~300 ms + 350 ms each)
+// New text fades in word by word (opacity only: cheap to draw). A big chunk that lands at once
+// (a whole paragraph) fades as one piece instead of hundreds of tiny animations.
+function Letters({ text, id }) {
+  if (text.length > 360) return <span className="nt" key={id}>{text}</span>;
+  const parts = text.split(/(\s+)/);
+  const step = Math.min(28, 300 / Math.max(1, parts.length / 2));
+  let n = 0;
+  return <span key={id}>{parts.map((w, i) => (!w || /^\s+$/.test(w) ? w
+    : <span key={i} className="nl" style={{ animationDelay: `${Math.round(n++ * step)}ms` }}>{w}</span>))}</span>;
+}
 function useStreamFade(text, active) {
   const st = useRef({ len: text.length, batches: [] }); // text present at mount is never animated
   const [, tick] = useState(0);
@@ -66,7 +84,7 @@ function T({ s, text, fade }) {
   if (s < fade[0].at) out.push(text.slice(0, fade[0].at - s));
   fade.forEach((b, i) => {
     const from = Math.max(s, b.at), to = Math.min(e, i + 1 < fade.length ? fade[i + 1].at : Infinity);
-    if (to > from) out.push(<span className="nt" key={b.id}>{text.slice(from - s, to - s)}</span>);
+    if (to > from) out.push(<Letters key={b.id} id={b.id} text={text.slice(from - s, to - s)} />);
   });
   return out;
 }
@@ -243,6 +261,117 @@ const ToolRow = memo(function ToolRow({ ev, enter, live = true }) {
   );
 });
 
+// A run of tool calls folds into one line: what's happening now (or, once done, what was done),
+// with "5 ran · 2 failed" at the end. Click it for every call.
+const DONE_WORDS = { Writing: ['edited', 'file', 'files'], Reading: ['read', 'file', 'files'], 'Running a command': ['ran', 'command', 'commands'], Searching: ['searched', 'time', 'times'], Browsing: ['browsed', 'page', 'pages'], 'Working with a subagent': ['used', 'subagent', 'subagents'], 'Working with sessions': ['used', 'session tool', 'session tools'], Planning: ['planned', 'step', 'steps'], Designing: ['made', 'mockup', 'mockups'], Working: ['used', 'tool', 'tools'] };
+function doneText(items) {
+  const by = new Map();
+  for (const ev of items) { const l = activityOf(ev.name)?.label || 'Working'; by.set(l, (by.get(l) || 0) + 1); }
+  const parts = [...by].map(([l, n]) => { const w = DONE_WORDS[l] || DONE_WORDS.Working; return w[0] + ' ' + n + ' ' + (n === 1 ? w[1] : w[2]); });
+  const s = parts.join(', ');
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+const ToolGroup = memo(function ToolGroup({ items, enter, live, fresh }) {
+  const [open, setOpen] = useState(false);
+  const running = live ? [...items].reverse().find((ev) => ev.status === 'running') : null;
+  const failed = items.filter((ev) => ev.status === 'error').length;
+  const stuck = !live && items.some((ev) => ev.status === 'running');
+  const diff = items.reduce((d, ev) => (ev.diff ? { add: d.add + (ev.diff.add || 0), del: d.del + (ev.diff.del || 0) } : d), { add: 0, del: 0 });
+  const thumbs = items.flatMap((ev) => ev.images || []).slice(0, 4);
+  const now = running || null;
+  const icon = now ? <Icon name="loader" className="spin" size={14} />
+    : stuck ? <span className="idle-dot" title="Didn't finish" />
+      : failed && failed === items.length ? <Icon name="x" size={14} style={{ color: 'var(--down)' }} />
+        : <Icon name="check" size={14} style={{ color: 'var(--up)' }} />;
+  return (
+    <div className={'tools tg' + (enter ? ' enter' : '') + (open ? ' open' : '')}>
+      <button className="tool-row tg-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        {icon}
+        {now ? <><b className="run-text">{activityOf(now.name)?.label || now.name}</b><span className="s run-text">{now.summary}</span></>
+          : <span className="tg-done">{doneText(items)}</span>}
+        {thumbs.length > 0 && <span className="thumbs">{thumbs.map((im) => <img key={im.file} src={im.thumb} alt="" title="Click to see it big" onClick={(e) => { e.stopPropagation(); viewImage(im.file); }} />)}</span>}
+        <DiffCount d={diff} />
+        <span className="tg-count">{items.length} ran{failed > 0 && <> · <span className="tg-fail">{failed} failed</span></>}</span>
+        <Icon name="right" size={13} className={'chev' + (open ? ' open' : '')} />
+      </button>
+      <div className={'collapse' + (open ? ' open' : '')} aria-hidden={!open}>
+        <div>{open && items.map((ev, i) => <ToolRow key={ev.id} ev={ev} enter={i > 0 && fresh(ev.id)} live={live} />)}</div>
+      </div>
+    </div>
+  );
+});
+
+// The agent asks you something: pick an option (or several) or type your own answer, per question.
+const Question = memo(function Question({ ev, enter }) {
+  const pending = ev.state === 'pending';
+  const [picked, setPicked] = useState({});   // question -> [labels]
+  const [typed, setTyped] = useState({});     // question -> text
+  const [sending, setSending] = useState(false);
+  const qs = ev.questions || [];
+  const valueOf = (q) => (typed[q.question]?.trim() ? typed[q.question].trim() : (picked[q.question] || []).join(', '));
+  const ready = qs.every((q) => valueOf(q));
+  const pick = (q, label) => setPicked((p) => {
+    const cur = p[q.question] || [];
+    const next = q.multiSelect ? (cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label]) : (cur[0] === label ? [] : [label]);
+    return { ...p, [q.question]: next };
+  });
+  const submit = async () => {
+    if (!ready || sending) return;
+    setSending(true);
+    await window.ike.threads.answer(ev.id, Object.fromEntries(qs.map((q) => [q.question, valueOf(q)])));
+  };
+  return (
+    <div className={'question' + (pending ? ' pending' : '') + (enter ? ' enter' : '')}>
+      <div className="kicker"><Icon name="help" size={13} />{pending ? (qs.length > 1 ? qs.length + ' questions for you' : 'A question for you') : ev.state === 'answered' ? 'Answered' : 'Not answered'}</div>
+      {qs.map((q) => (
+        <div className="q-one" key={q.question}>
+          <div className="q-head">{q.header && <span className="q-chip">{q.header}</span>}<b>{q.question}</b>{q.multiSelect && pending && <small>Pick any</small>}</div>
+          {pending ? (
+            <>
+              <div className="q-opts">
+                {q.options.map((o) => {
+                  const on = (picked[q.question] || []).includes(o.label) && !typed[q.question]?.trim();
+                  return (
+                    <button key={o.label} className={'q-opt' + (on ? ' on' : '')} onClick={() => pick(q, o.label)} aria-pressed={on}>
+                      <span className={'q-mark' + (q.multiSelect ? ' sq' : '')}>{on && <Icon name="check" size={11} />}</span>
+                      <span><b>{o.label}</b>{o.description && <small>{o.description}</small>}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <input className="q-type" placeholder="Or type your own answer" value={typed[q.question] || ''}
+                onChange={(e) => setTyped((t) => ({ ...t, [q.question]: e.target.value }))}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } }} />
+            </>
+          ) : <div className="q-answer">{ev.answers?.[q.question] || <i>No answer</i>}</div>}
+        </div>
+      ))}
+      {pending && (
+        <div className="q-actions">
+          <button className="btn" disabled={!ready || sending} onClick={submit}>{sending ? 'Sending...' : 'Send answer' + (qs.length > 1 ? 's' : '')}</button>
+          <button className="btn ghost" disabled={sending} onClick={() => window.ike.threads.answer(ev.id, null)}>Skip</button>
+        </div>
+      )}
+    </div>
+  );
+});
+
+// "Switched to Noki - Standard": a divider where the agent or model changed, with the handoff it got.
+const Switch = memo(function Switch({ ev, enter }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className={'m-switch' + (enter ? ' enter' : '')}>
+      <div className="sw-line">
+        <span className="sw-rule" />
+        <span className="sw-label"><span>Switched to</span><ProviderIcon id={ev.provider} model={ev.model} size={14} /><b>{ev.label}</b>{ev.modelLabel && <><span className="sw-dash">-</span><b>{ev.modelLabel}</b></>}</span>
+        {ev.handoff && <button className={'sw-btn' + (open ? ' on' : '')} onClick={() => setOpen(!open)} aria-expanded={open}>Handoff<Icon name="down" size={12} className={'chev' + (open ? ' up' : '')} /></button>}
+        <span className="sw-rule" />
+      </div>
+      {ev.handoff && <div className={'collapse' + (open ? ' open' : '')} aria-hidden={!open}><div>{open && <pre className="sw-pre">{ev.handoff}</pre>}</div></div>}
+    </div>
+  );
+});
+
 const Approval = memo(function Approval({ ev, enter }) {
   const pending = ev.state === 'pending';
   const body = ev.input?.command || ev.input?.content || ev.input?.contents || ev.input?.new_string || ev.summary || JSON.stringify(ev.input, null, 2);
@@ -295,12 +424,14 @@ const Attachment = memo(function Attachment({ ev, enter }) {
 
 // Group consecutive tool events into one box, like the mockup.
 // Rows that were not there when the thread was opened slide in; old ones never re-animate.
-function Events({ events, baseline, streaming }) {
+function Events({ events, baseline, streaming, threadId }) {
   const out = [];
   let group = null;
   for (const ev of events) {
     // Checklist updates already show as the card above the composer.
     if (ev.t === 'tool' && ev.name === 'Checklist' && ev.status !== 'error') continue;
+    // ...and questions as their own card
+    if (ev.t === 'tool' && (ev.name === 'AskUserQuestion' || ev.name === 'ask_user')) continue;
     if (ev.t === 'tool') {
       if (!group) { group = []; out.push({ kind: 'tools', items: group, id: ev.id }); }
       group.push(ev);
@@ -312,13 +443,16 @@ function Events({ events, baseline, streaming }) {
   const fresh = (id) => !baseline.has(id);
   const last = events[events.length - 1];
   return out.map((g) => {
-    if (g.kind === 'tools') return <div className={'tools' + (fresh(g.id) ? ' enter' : '')} key={g.id}>{g.items.map((ev, i) => <ToolRow key={ev.id} ev={ev} enter={i > 0 && fresh(ev.id)} live={streaming} />)}</div>;
+    if (g.kind === 'tools') return <ToolGroup key={g.id} items={g.items} enter={fresh(g.id)} live={streaming} fresh={fresh} />;
     const ev = g.ev;
     const cls = fresh(ev.id) ? ' enter' : '';
     if (ev.t === 'user') return <div className={'m-user' + cls + (ev.queued ? ' queued' : '')} key={ev.id}>{ev.text}{ev.files?.length ? <UserFiles files={ev.files} /> : null}{ev.queued && <span className="m-queued">Sends when this turn ends</span>}</div>;
     if (ev.t === 'text') return ev.text ? <div className={'m-wrap' + (cls ? ' enter-fade' : '')} key={ev.id}><StreamMarkdown text={ev.text} active={streaming && ev === last} /></div> : null;
     if (ev.t === 'approval') return <Approval key={ev.id} ev={ev} enter={!!cls} />;
+    if (ev.t === 'question') return <Question key={ev.id} ev={ev} enter={!!cls} />;
+    if (ev.t === 'switch') return <Switch key={ev.id} ev={ev} enter={!!cls} />;
     if (ev.t === 'attach') return <Attachment key={ev.id} ev={ev} enter={!!cls} />;
+    if (ev.t === 'mockup') return <Mockup key={ev.id} ev={ev} threadId={threadId} enter={!!cls} />;
     if (ev.t === 'error') return (
       <div className={'m-error' + cls} key={ev.id}>{ev.text}
         {/Failed to authenticate|OAuth (session|token) (expired|has expired)|not logged in|Please run \/login|Invalid API key/i.test(ev.text || '') && /claude/i.test(ev.text || '') && (
@@ -329,12 +463,13 @@ function Events({ events, baseline, streaming }) {
     );
     if (ev.t === 'note') return <div className={'m-note' + cls} key={ev.id}><Icon name="minimize" size={12} />{ev.text}</div>;
     if (ev.t === 'done') {
-      const bits = [];
-      if (ev.ms) bits.push((ev.ms / 1000).toFixed(1) + ' s');
-      const out = ev.usage?.output ?? ev.usage?.output_tokens;
-      if (out) bits.push(fmtTok(out) + ' tokens out');
+      const ms = ev.wall || ev.ms;
+      const inp = ev.usage?.input ?? ev.usage?.input_tokens, out = ev.usage?.output ?? ev.usage?.output_tokens;
+      const bits = [ms ? 'Ran for ' + ranFor(ms) : 'Done'];
+      if (out) bits.push(fmtTok(out) + ' tokens');
       if (typeof ev.turnCost === 'number' && ev.turnCost > 0) bits.push(fmtCost(ev.turnCost));
-      return <div className={'m-done' + cls} key={ev.id}>Done{bits.length ? ' · ' + bits.join(' · ') : ''}</div>;
+      const tip = [inp ? fmtTok(inp) + ' tokens in' : '', out ? fmtTok(out) + ' tokens out' : ''].filter(Boolean).join(', ');
+      return <div className={'m-done' + cls} key={ev.id} title={tip || undefined}><Icon name="check" size={12} />{bits.join(' · ')}</div>;
     }
     return null;
   });
@@ -484,12 +619,23 @@ function CostChip({ thread, onClick }) {
 }
 function UsageRow({ title, sub, w }) {
   const p = Math.round(w.utilization * 100);
+  const lvl = p >= 90 ? ' hot' : p >= 70 ? ' warm' : '';
+  const r = resetIn(w.resetsAt);
   return (
-    <div className="fp-row">
-      <div className="fp-l"><span>{title}<em>{sub}</em></span><b>{p}%</b></div>
-      <div className="bar"><div style={{ width: p + '%', background: p >= 90 ? 'var(--down)' : undefined }} /></div>
-      <div className="fp-r">{resetIn(w.resetsAt)}</div>
+    <div className={'ur' + lvl}>
+      <div className="ur-top"><span className="ur-t">{title}</span><span className="ur-p">{p}<small>%</small></span></div>
+      <div className="ur-bar"><div style={{ width: Math.max(p, 1) + '%' }} /></div>
+      <div className="ur-sub"><span>{sub}</span><span>{r ? r.charAt(0).toUpperCase() + r.slice(1) : ''}</span></div>
     </div>
+  );
+}
+function UsageSection({ icon, name, tag, children, link }) {
+  return (
+    <section className="us">
+      <div className="us-h"><ProviderIcon id={icon} size={16} /><b>{name}</b>{tag && <span className="us-tag">{tag}</span>}
+        {link && <button className="us-link" onClick={link.onClick} title={link.title}>{link.label}<Icon name="external" size={11} /></button>}</div>
+      {children}
+    </section>
   );
 }
 const codexWin = (w) => (!w.minutes ? ['Usage', ''] : w.minutes >= 1440 * 6 ? ['This week', 'All models'] : w.minutes >= 1440 ? [Math.round(w.minutes / 1440) + '-day window', ''] : ['Current session', Math.round(w.minutes / 60) + '-hour window']);
@@ -507,32 +653,34 @@ function SideFoot({ limits, openSettings }) {
   return (
     <div className="side-foot" ref={ref}>
       {open === 'usage' && (
-        <div className="foot-pop pop-in">
-          <div className="fp-h"><b>Claude</b><ProviderIcon id="claude-code" size={13} /></div>
-          {WINDOWS.map(([k, title, sub]) => (win[k]?.utilization != null ? <UsageRow key={k} title={title} sub={sub} w={win[k]} /> : null))}
-          {!Object.keys(win).length && <div className="fp-empty">Shows up after your first Claude Code turn.</div>}
-          <button className="btn ghost small" onClick={() => { setOpen(null); window.ike.openExternal('https://claude.ai/settings/usage'); }}><Icon name="external" size={12} />Full usage on claude.ai</button>
-          {nk && (
-            <>
-              <div className="fp-h fp-sep"><b>Noki</b><span className="fp-tier">{nk.tier === 'free' ? 'Free' : nk.tier === 'pro' ? 'Pro' : 'Staff'}</span><ProviderIcon id="noki" size={13} /></div>
-              {(nk.pools || []).filter((p) => p.key !== 'premium' || (p.limit !== 0 && nk.tier !== 'free')).map((p) => (
-                p.limit < 0 ? <div className="fp-row" key={p.key}><div className="fp-l"><span>{p.label}</span><b>No limit</b></div></div>
-                  : <UsageRow key={p.key} title={p.label} sub={p.used + ' of ' + p.limit + ' units'} w={{ utilization: p.limit ? Math.min(1, p.used / p.limit) : 0, resetsAt: p.resets_at ? Date.parse(p.resets_at) : null }} />
-              ))}
-              {nk.tier === 'free' && <button className="btn ghost small" onClick={() => { setOpen(null); window.ike.openExternal('https://nookara.cc/me#membership'); }}><Icon name="sparkle" size={12} />Get more with Nookara Pro</button>}
-            </>
-          )}
+        <div className="foot-pop usage-pop pop-in">
+          <div className="us-title">Usage</div>
+          <UsageSection icon="claude-code" name="Claude" link={{ label: 'claude.ai', title: 'Full usage on claude.ai', onClick: () => { setOpen(null); window.ike.openExternal('https://claude.ai/settings/usage'); } }}>
+            {WINDOWS.map(([k, title, sub]) => (win[k]?.utilization != null ? <UsageRow key={k} title={title} sub={sub} w={win[k]} /> : null))}
+            {!Object.keys(win).length && <div className="us-empty">Shows up after your first Claude Code turn.</div>}
+          </UsageSection>
+          {nk && (() => {
+            const pools = (nk.pools || []).filter((p) => p.key !== 'premium' || (p.limit !== 0 && nk.tier !== 'free'));
+            const unlimited = pools.length && pools.every((p) => p.limit < 0);
+            return (
+              <UsageSection icon="noki" name="Noki" tag={nk.tier === 'free' ? 'Free' : nk.tier === 'pro' ? 'Pro' : 'Staff'}
+                link={nk.tier === 'free' ? { label: 'Get Pro', title: 'More Noki with Nookara Pro', onClick: () => { setOpen(null); window.ike.openExternal('https://nookara.cc/me#membership'); } } : null}>
+                {unlimited ? <div className="us-empty us-ok"><Icon name="check" size={13} />No limits on your account</div>
+                  : pools.map((p) => (p.limit < 0 ? <div className="ur-free" key={p.key}><span>{p.label}</span><b>No limit</b></div>
+                    : <UsageRow key={p.key} title={p.label} sub={p.used + ' of ' + p.limit + ' units'} w={{ utilization: p.limit ? Math.min(1, p.used / p.limit) : 0, resetsAt: p.resets_at ? Date.parse(p.resets_at) : null }} />))}
+              </UsageSection>
+            );
+          })()}
           {cx && (
-            <>
-              <div className="fp-h fp-sep"><b>Codex</b><ProviderIcon id="codex" size={13} /></div>
+            <UsageSection icon="codex" name="Codex">
               {['primary', 'secondary'].map((k) => {
                 const w = cxWin[k];
                 if (!w || w.utilization == null) return null;
                 const [title, sub] = codexWin(w);
                 return <UsageRow key={k} title={title} sub={sub} w={w} />;
               })}
-              {!Object.keys(cxWin).length && <div className="fp-empty">Shows up after your first Codex turn.</div>}
-            </>
+              {!Object.keys(cxWin).length && <div className="us-empty">Shows up after your first Codex turn.</div>}
+            </UsageSection>
           )}
         </div>
       )}
@@ -549,79 +697,50 @@ function SideFoot({ limits, openSettings }) {
   );
 }
 
-export default function Code({ settings, saveSettings, focusThread, draft, openSettings }) {
-  const paneMode = settings.rightPane || 'auto'; // auto | open | closed
-  const [paneHas, setPaneHas] = useState(false);
-  const paneShown = paneMode === 'open' || (paneMode === 'auto' && paneHas);
-  const setPane = (m) => saveSettings({ rightPane: m });
-  const [threads, setThreads] = useState([]);
-  const [sel, setSel] = useState(null);
+// One session: header, chat, checklist and composer. Code shows up to four of these side by side.
+function ThreadPane({ id, providers, detect, openSettings, pendingSend, split, focused, onFocus, onClose, onGone, onThreadMeta, onClear, onGit, onRefresh, setPane, paneShown, setTabReq }) {
   const [thread, setThread] = useState(null);
-  const [providers, setProviders] = useState({});
-  const [detect, setDetect] = useState({});
-  const [limits, setLimits] = useState({});
   const [text, setText] = useState('');
-  const [refreshKey, setRefreshKey] = useState(0);
   const [git, setGit] = useState(null);
-  const [tabReq, setTabReq] = useState(null);
-  const [starting, setStarting] = useState(false); // start screen open: no thread exists until the first message is sent
-  const pendingSend = useRef(null);
-  const selRef = useRef(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [ctxOpen, setCtxOpen] = useState(false);
   const msgsRef = useRef(null);
-  const baseline = useRef(new Set()); // event ids already there when the thread was opened: those never animate in
-  selRef.current = sel;
+  const baseline = useRef(new Set()); // event ids already there when the session was opened: those never animate in
 
   useEffect(() => {
-    window.ike.threads.list().then((l) => { setThreads(l); if (l[0]) setSel((s) => s || l[0].id); });
-    window.ike.providers.list().then(setProviders);
-    window.ike.providers.detect().then(setDetect);
-    window.ike.rateLimits().then(setLimits);
-    const offE = window.ike.onThreadEvent(({ threadId, op, ev, id, patch, chunk }) => {
-      if (threadId !== selRef.current) return;
+    setThread(null); setText('');
+    let alive = true;
+    window.ike.threads.open(id).then((t) => {
+      if (!alive) return;
+      baseline.current = new Set((t?.events || []).map((e) => e.id)); setThread(t);
+      const p = pendingSend.current; // first message of a session made from the start screen
+      if (p && p.id === id) { pendingSend.current = null; window.ike.threads.send(p.id, p.msg, p.items).catch((e) => console.error(e)); }
+    }, () => onGone?.(id));
+    const offE = window.ike.onThreadEvent(({ threadId, op, ev, id: eid, patch, chunk }) => {
+      if (threadId !== id) return;
       setThread((t) => {
         if (!t || t.id !== threadId) return t;
         if (op === 'add') return { ...t, events: [...t.events, ev] };
-        if (op === 'remove') return { ...t, events: t.events.filter((e) => e.id !== id) };
-        return {
-          ...t,
-          events: t.events.map((e) => (e.id !== id ? e : op === 'append' ? { ...e, text: (e.text || '') + chunk } : { ...e, ...patch })),
-        };
+        if (op === 'remove') return { ...t, events: t.events.filter((e) => e.id !== eid) };
+        return { ...t, events: t.events.map((e) => (e.id !== eid ? e : op === 'append' ? { ...e, text: (e.text || '') + chunk } : { ...e, ...patch })) };
       });
       if (op !== 'append' && (ev?.t === 'tool' || patch?.status)) setRefreshKey((k) => k + 1);
     });
-    const offM = window.ike.onThreadMeta((m) => {
-      setThreads((l) => [m, ...l.filter((x) => x.id !== m.id)].sort((a, b) => b.updatedAt - a.updatedAt));
-      setThread((t) => (t && t.id === m.id ? { ...t, ...m } : t));
-    });
-    const offR = window.ike.onRateLimit(setLimits);
-    return () => { offE(); offM(); offR(); };
-  }, []);
-
-  useEffect(() => { if (focusThread?.id) { setStarting(false); setSel(focusThread.id); } }, [focusThread]);
-  useEffect(() => { if (draft?.at) { setStarting(true); setSel(null); } }, [draft]);
-  useEffect(() => { if (sel) window.ike.threads.open(sel).then((t) => {
-    baseline.current = new Set((t?.events || []).map((e) => e.id)); setThread(t);
-    const p = pendingSend.current; // first message of a thread made from the start screen
-    if (p && p.id === sel) { pendingSend.current = null; window.ike.threads.send(p.id, p.msg, p.items).catch((e) => console.error(e)); }
-  }); else setThread(null); }, [sel]);
+    const offM = window.ike.onThreadMeta((m) => { if (m.id === id) setThread((t) => (t ? { ...t, ...m } : t)); });
+    return () => { alive = false; offE(); offM(); if (id.startsWith('r:')) window.ike.threads.close(id).catch(() => {}); };
+  }, [id]);
   useEffect(() => { const el = msgsRef.current; if (el) el.scrollTop = el.scrollHeight; }, [thread?.events]);
   const dir = workDir(thread);
   useEffect(() => { setGit(null); }, [dir]);
-  useEffect(() => { if (dir && !starting) window.ike.git(dir).then(setGit); }, [dir, refreshKey, starting]);
-
-  const newThread = () => { setStarting(true); setSel(null); };
-  const pickThread = (id) => { setStarting(false); setSel(id); };
-  // Only now does the thread get created: first message sent from the start screen.
-  const startThread = async (fields, msg, items = []) => {
-    const t = await window.ike.threads.create(fields);
-    setThreads((l) => [t, ...l.filter((x) => x.id !== t.id)]);
-    pendingSend.current = { id: t.id, msg, items };
-    selRef.current = t.id;
-    setStarting(false);
-    setSel(t.id);
-  };
+  useEffect(() => { if (dir && !thread?.remote) window.ike.git(dir).then(setGit); }, [dir, refreshKey]);
+  // the focused pane drives the diff / files panel
+  useEffect(() => { if (focused) { onGit?.(git); onRefresh?.(refreshKey); } }, [focused, git, refreshKey]);
+  useEffect(() => { if (focused && thread) onThreadMeta?.(thread); }, [focused, thread]);
 
   const att = useAttachments();
+  const prov = thread && providers[thread.provider];
+  const busy = thread && (thread.status === 'working' || thread.status === 'needs_you');
+  const patch = async (p) => { try { const m = await window.ike.threads.update(thread.id, p); setThread((t) => ({ ...t, ...m })); } catch (e) { att.setErr(String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')); } };
   // Hearth's own slash commands run here; anything else (like Claude Code's) goes to the agent as text.
   const runCommand = async (raw) => {
     const c = parseSlash(raw);
@@ -632,7 +751,7 @@ export default function Code({ settings, saveSettings, focusThread, draft, openS
     if (c.name === 'context' || c.name === 'cost') { setCtxOpen(true); return true; }
     if (c.name === 'clear') {
       const t = await window.ike.threads.create({ cwd: thread.cwd, provider: thread.provider, model: thread.model, perm: thread.perm, effort: thread.effort });
-      setThreads((l) => [t, ...l.filter((x) => x.id !== t.id)]); pickThread(t.id); return true;
+      onClear?.(t); return true;
     }
     if (busy) return fail('Wait for this turn to finish first.') || true;
     if (c.name === 'model') {
@@ -658,133 +777,437 @@ export default function Code({ settings, saveSettings, focusThread, draft, openS
     try { await window.ike.threads.send(thread.id, msg, items); att.clear(); }
     catch (e) { att.setErr(String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')); if (msg) setText(msg); }
   };
-
-  const [ctxOpen, setCtxOpen] = useState(false);
   const ccCommands = useClaudeCommands();
-  const slash = useSlash({ text, setText, provider: thread?.provider, ccCommands, run: (cmd) => sendRef.current?.(cmd) });
-  const patch = async (p) => { const m = await window.ike.threads.update(thread.id, p); setThread((t) => ({ ...t, ...m })); };
-  const busy = thread && (thread.status === 'working' || thread.status === 'needs_you');
   const sendRef = useRef(null);
+  const slash = useSlash({ text, setText, provider: thread?.provider, ccCommands, run: (cmd) => sendRef.current?.(cmd) });
   sendRef.current = async (cmd) => { if (!(await runCommand(cmd))) { setText(''); window.ike.threads.send(thread.id, cmd, []).catch(() => setText(cmd)); } };
   const stopNow = () => { if (thread && busy) window.ike.threads.stop(thread.id); };
-  // Esc stops the agent (unless a menu is open, where Esc closes the menu).
+  // A mockup's hearth.send("...") puts its text in this session's message box, ready to send.
   useEffect(() => {
-    if (!busy) return;
+    const on = (e) => {
+      if (e.detail?.threadId !== id || typeof e.detail.text !== 'string') return;
+      setText(e.detail.text);
+      onFocus?.();
+      setTimeout(() => { const el = document.getElementById('ask-' + id); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }, 0);
+    };
+    window.addEventListener('hearth:draft', on);
+    return () => window.removeEventListener('hearth:draft', on);
+  }, [id]);
+  // Esc stops the agent in the focused pane (unless a menu is open, where Esc closes the menu).
+  useEffect(() => {
+    if (!busy || !focused) return;
     const onKey = (e) => { if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); stopNow(); } };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [busy, thread?.id]);
-  // Active at the top, then recently finished, then older ones folded away.
-  const olderDays = Math.max(1, Number(settings.threadsOlderDays) || 3);
-  const cutoff = Date.now() - olderDays * 86400000;
-  const working = threads.filter((t) => t.status === 'working' || t.status === 'needs_you');
-  const recent = threads.filter((t) => !working.includes(t) && (t.updatedAt || 0) >= cutoff);
-  const older = threads.filter((t) => !working.includes(t) && (t.updatedAt || 0) < cutoff);
-  const [olderOpen, setOlderOpen] = useState(() => localStorage.getItem('hearth.olderOpen') === '1');
-  const toggleOlder = () => setOlderOpen((o) => { localStorage.setItem('hearth.olderOpen', o ? '0' : '1'); return !o; });
-  const prov = thread && providers[thread.provider];
-  const provOpts = Object.entries(providers).map(([id, p]) => {
-    const d = detect[id];
-    return { value: id, label: p.label, sub: d && !d.installed ? d.detail : p.how, icon: <ProviderIcon id={id} size={15} /> };
+  }, [busy, focused, thread?.id]);
+
+  // only providers that are set up (plus the one this session already uses); the rest are one click away in Settings
+  const provOpts = Object.entries(providers).filter(([pid, p]) => p.ready !== false || pid === thread?.provider).map(([pid, p]) => {
+    const d = detect[pid];
+    return { value: pid, label: p.label, sub: d && !d.installed ? d.detail : p.how, icon: <ProviderIcon id={pid} size={15} /> };
   });
   const modelOpts = (prov?.models || []).map((m) => ({ value: m.id, label: m.label, sub: m.sub || undefined, disabled: !!m.locked, title: m.needsPro ? 'Needs Nookara Pro' : undefined, icon: <ProviderIcon id={thread.provider} model={m.id} size={15} /> }));
   if (thread?.model && prov && !modelOpts.some((o) => o.value === thread.model)) modelOpts.unshift({ value: thread.model, label: thread.model, icon: <ProviderIcon id={thread.provider} size={15} /> });
-  const claudeLimit = limits.claude;
 
-  const Row = (t) => (
-    <button key={t.id} className={'trow in' + (t.id === sel ? ' on' : '')} onClick={() => pickThread(t.id)}>
-      <span className="t1"><span className={'dot ' + dotFor(t.status)} /><span>{t.title}</span></span>
-      <span className="t2"><span title={workDir(t)}>{folderLabel(t)}</span><span>·</span><span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><ProviderIcon id={t.provider} size={12} />{providers[t.provider]?.label || t.provider}</span>
+  if (!thread) return <section className={'tpane' + (focused ? ' focused' : '')} onMouseDown={onFocus}><div className="empty" style={{ margin: 'auto' }}><Icon name="loader" className="spin" size={16} /></div></section>;
+  const askId = 'ask-' + thread.id;
+  return (
+    <section className={'tpane' + (focused ? ' focused' : '') + (split ? ' is-split' : '')} onMouseDown={onFocus} onFocusCapture={onFocus}>
+      <div className="thead">
+        <h1 title={thread.title}>{thread.title}</h1>
+        <span className="chip folder-chip" title={workDir(thread)}><Icon name="folder" size={12} />{folderLabel(thread)}
+          {thread.work && <button className="chip-x" aria-label="Back to the project folder" title={'Back to ' + thread.cwd} disabled={busy} onClick={() => window.ike.threads.setWork(thread.id, '.')}><Icon name="x" size={11} /></button>}
+        </span>
+        <GitBar git={git} onOpen={() => { setPane('open'); setTabReq({ tab: 'diff', at: Date.now() }); }} />
+        <CostChip thread={thread} onClick={() => setCtxOpen(true)} />
+        {busy && <button className="btn ghost small" onClick={stopNow}><Icon name="stop" size={13} />Stop</button>}
+        {!split && <button className={'iconbtn' + (paneShown ? ' on' : '')} aria-label={paneShown ? 'Hide side panel' : 'Show side panel'} title={paneShown ? 'Hide diff / files panel' : 'Show diff / files panel'}
+          onClick={() => setPane(paneShown ? 'closed' : 'open')}><Icon name="panel" /></button>}
+        {split ? <button className="iconbtn" aria-label="Close this pane" title="Close this pane (the session stays in the list)" onClick={(e) => { e.stopPropagation(); onClose(); }}><Icon name="x" /></button>
+          : <button className="iconbtn" aria-label="Delete session" title="Delete session" onClick={async () => {
+            if (!confirm('Delete this session? Its files stay, only the chat goes.')) return;
+            await window.ike.threads.remove(thread.id); onGone?.(thread.id);
+          }}><Icon name="trash" /></button>}
+      </div>
+      <div className="msgs" ref={msgsRef}>
+        <div className="msgs-in">
+          {!thread.events.length && <div className="empty">Ask for anything in <code>{thread.cwd}</code></div>}
+          <Events events={thread.events} baseline={baseline.current} streaming={thread.status === 'working'} threadId={thread.id} />
+          {thread.status === 'working' && (() => {
+            const run = [...thread.events].reverse().find((e) => e.t === 'tool' && e.status === 'running');
+            return <div className="m-done m-working enter"><AgentLoader tool={run?.name} size={22} /><ActivityText tool={run?.name} /></div>;
+          })()}
+        </div>
+      </div>
+      <Checklist items={thread.checklist} hidden={!!thread.checklistHidden} live={thread.status === 'working' || thread.status === 'needs_you'} />
+      <div className="composer">
+        <div className="composer-in">
+          <div className={'box' + (att.over ? ' drop-over' : '')} {...att.dropProps}>
+            {slash.menu}
+            <AttachChips att={att} />
+            <label htmlFor={askId} style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>Message</label>
+            <textarea id={askId} rows={2} value={text} placeholder={busy ? 'Working... you can type the next message' : 'Ask, or tell it what to build'}
+              onChange={(e) => setText(e.target.value)} onPaste={att.onPaste}
+              onKeyDown={(e) => { if (slash.onKeyDown(e)) return; if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); sendNow(); } }} />
+            <div className="box-bar">
+              <AttachButton att={att} />
+              <Dropdown compact up label="Provider" value={thread.provider} options={provOpts} disabled={busy} empty="Provider" footer={{ label: 'Add provider', onClick: () => openSettings('providers') }}
+                onPick={(provider) => patch({ provider, model: (providers[provider]?.models.find((m) => !m.locked) || providers[provider]?.models[0])?.id || '' })} />
+              <Dropdown compact up label="Model" value={thread.model} options={modelOpts} disabled={busy || !modelOpts.length} empty="Default model"
+                onPick={(model) => patch({ model })} />
+              <Dropdown compact up label="Permissions" value={thread.perm} options={permOptions()} disabled={busy}
+                onPick={(perm) => patch({ perm })} />
+              <EffortSlider value={thread.effort || 'high'} provider={thread.provider} disabled={busy} onChange={(effort) => patch({ effort })} />
+              <span style={{ flex: 1 }} />
+              <ContextMeter thread={thread} open={ctxOpen} setOpen={setCtxOpen} onCompact={() => window.ike.threads.compact(thread.id, '')} />
+              {busy && !text.trim() && !att.files.length
+                ? <button key="stop" className="btn small stop-btn swap" aria-label="Stop" title="Stop (Esc)" onClick={stopNow}><Icon name="stop" size={14} /></button>
+                : <button key="send" className="btn small swap" aria-label="Send" onClick={sendNow} disabled={!text.trim() && !att.files.length}><Icon name="up" size={14} /></button>}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// Right-click menu for a session in the list.
+function RowMenu({ menu, close, actions }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const off = (e) => { if (!ref.current?.contains(e.target)) close(); };
+    const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
+    window.addEventListener('mousedown', off, true); window.addEventListener('keydown', key, true); window.addEventListener('blur', close);
+    return () => { window.removeEventListener('mousedown', off, true); window.removeEventListener('keydown', key, true); window.removeEventListener('blur', close); };
+  }, []);
+  const x = Math.min(menu.x, window.innerWidth - 236), y = Math.min(menu.y, window.innerHeight - 260);
+  const item = (icon, label, fn, cls = '', disabled = false) => (
+    <button className={'cm-item ' + cls} disabled={disabled} onClick={() => { close(); fn(); }}><Icon name={icon} size={14} />{label}</button>
+  );
+  const t = menu.t;
+  return (
+    <div className="cm" ref={ref} style={{ left: x, top: y }} role="menu">
+      {item('code', 'Open', () => actions.open(t.id))}
+      {item('columns', menu.inSplit ? 'Already side by side' : 'Open side by side', () => actions.split(t.id), '', menu.inSplit || menu.full)}
+      {!t.remote && item('pin', t.pinned ? 'Unpin' : 'Pin to the top', () => actions.pin(t, !t.pinned))}
+      {!t.remote && t.kind === 'project' && item('palette', 'Edit project', () => actions.editProject(t))}
+      {!t.remote && item('pencil', 'Rename', () => actions.rename(t))}
+      {t.remote ? <div className="cm-note"><Icon name={t.remote.kind === 'cloud' ? 'cloud' : 'monitor'} size={13} />Runs on {t.remote.name}</div> : <>
+      <div className="cm-sep" />
+      {item(menu.tucked ? 'up' : 'down', menu.tucked ? 'Move back to Recent' : 'Move to Older', () => actions.tuck(t, !menu.tucked), '', menu.active)}
+      {item('folder', 'Show folder', () => window.ike.fileReveal(t.cwd))}
+      <div className="cm-sep" />
+      {item('trash', 'Delete', () => actions.remove(t), 'danger')}</>}
+    </div>
+  );
+}
+
+// A project's threads: the sessions its coordinator started. Open one to read it or talk to it directly.
+function ProjectSide({ project, kids, open, setOpen, paneProps }) {
+  const cur = open && kids.some((k) => k.id === open) ? open : null;
+  const busyN = kids.filter((k) => k.status === 'working' || k.status === 'needs_you').length;
+  return (
+    <aside className={'pj-side' + (cur ? ' wide' : '')} style={{ '--pc': project.color || 'var(--accent)' }}>
+      {cur ? (
+        <>
+          <div className="pj-side-h"><button className="iconbtn" onClick={() => setOpen(null)} aria-label="Back to threads" title="Back to threads"><Icon name="left" size={14} /></button>
+            <b>Thread</b><span className="n">{project.title}</span></div>
+          <div className="pj-thread">
+            <ThreadPane key={cur} id={cur} {...paneProps} split focused={false} onFocus={() => {}} onClose={() => setOpen(null)} onGone={() => setOpen(null)}
+              onThreadMeta={() => {}} onClear={() => {}} onGit={() => {}} onRefresh={() => {}} paneShown={false} />
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="pj-side-h"><ProjectBadge t={project} size={20} /><b>Threads</b><span className="n">{kids.length}{busyN ? ` · ${busyN} working` : ''}</span></div>
+          <div className="pj-side-list">
+            {kids.map((k) => (
+              <button key={k.id} className="trow in pj-trow" onClick={() => setOpen(k.id)}>
+                <span className="t1"><span className={'dot ' + dotFor(k.status)} /><span>{k.title}</span></span>
+                <span className="t2"><span>{k.status === 'working' ? 'working' : k.status === 'needs_you' ? 'needs you' : k.status === 'error' ? 'error' : 'done'}</span><span className="when">{ago(k.updatedAt)}</span></span>
+              </button>
+            ))}
+            {!kids.length && <div className="pj-side-empty"><Icon name="users" size={22} /><p>No threads yet. Ask the coordinator for something bigger and it splits the work into threads here, running side by side.</p></div>}
+          </div>
+          {project.instructions?.trim() && <div className="pj-side-instr"><div className="sub-h">Instructions</div><p>{project.instructions.trim().slice(0, 400)}{project.instructions.length > 400 ? '...' : ''}</p></div>}
+        </>
+      )}
+    </aside>
+  );
+}
+
+const PANES_KEY = 'hearth.panes';
+export default function Code({ settings, saveSettings, focusThread, draft, openSettings }) {
+  const paneMode = settings.rightPane || 'auto'; // auto | open | closed
+  const [paneHas, setPaneHas] = useState(false);
+  const setPane = (m) => saveSettings({ rightPane: m });
+  const [threads, setThreads] = useState([]);
+  // the sessions on screen (1 to 4) and which one has focus
+  const [panes, setPanes] = useState(() => { try { const p = JSON.parse(localStorage.getItem(PANES_KEY) || '[]'); return Array.isArray(p) ? p.filter((x) => typeof x === 'string').slice(0, 4) : []; } catch { return []; } });
+  const [focus, setFocus] = useState(0);
+  const sel = panes[Math.min(focus, panes.length - 1)] || null;
+  const [focusedThread, setFocusedThread] = useState(null);
+  const [providers, setProviders] = useState({});
+  const [detect, setDetect] = useState({});
+  const [limits, setLimits] = useState({});
+  const [git, setGit] = useState(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [tabReq, setTabReq] = useState(null);
+  const [startText, setStartText] = useState(''); // what's in the new session box right now, kept while you look at other sessions
+  const [starting, setStarting] = useState(false); // start screen open: no session exists until the first message is sent
+  const [menu, setMenu] = useState(null);         // right-click menu on a session
+  const [renaming, setRenaming] = useState(null); // session id being renamed in the list
+  const [dragOver, setDragOver] = useState(false);
+  const [projDlg, setProjDlg] = useState(null);   // {} for a new project, or the project being edited
+  const [pinOver, setPinOver] = useState(false);
+  const [projThread, setProjThread] = useState(null); // the project thread opened in the side panel
+  const sideOpen = settings.sessionsSide !== false;
+  const pendingSend = useRef(null);
+  // Sessions on your other devices and Cloud machines (needs remote control on)
+  const [remote, setRemote] = useState({ up: false, devices: [] });
+  const [devClosed, setDevClosed] = useState(() => { try { return new Set(JSON.parse(localStorage.getItem('hearth.devClosed') || '[]')); } catch { return new Set(); } });
+  const toggleDev = (id) => setDevClosed((s0) => { const n = new Set(s0); n.has(id) ? n.delete(id) : n.add(id); localStorage.setItem('hearth.devClosed', JSON.stringify([...n])); return n; });
+  useEffect(() => {
+    if (!settings.remoteControl) { setRemote({ up: false, devices: [] }); return undefined; }
+    let alive = true, t = null;
+    const load = () => { clearTimeout(t); t = setTimeout(() => window.ike.remoteSessions.list().then((r) => alive && setRemote(r)).catch(() => {}), 250); };
+    load();
+    const off = window.ike.onRemoteSessions(load);
+    const iv = setInterval(load, 30000);
+    return () => { alive = false; off(); clearInterval(iv); clearTimeout(t); };
+  }, [settings.remoteControl]);
+
+  useEffect(() => { localStorage.setItem(PANES_KEY, JSON.stringify(panes)); }, [panes]);
+  useEffect(() => {
+    window.ike.threads.list().then((l) => {
+      setThreads(l);
+      setPanes((p) => { const ok = p.filter((id) => id.startsWith('r:') || l.some((t) => t.id === id)); return ok.length ? ok : (l[0] ? [l[0].id] : []); });
+    });
+    window.ike.providers.list().then(setProviders);
+    window.ike.providers.detect().then(setDetect);
+    const refreshProv = () => { window.ike.providers.list().then(setProviders); window.ike.providers.detect().then(setDetect); };
+    window.addEventListener('focus', refreshProv);
+    window.ike.rateLimits().then(setLimits);
+    const offM = window.ike.onThreadMeta((m) => {
+      if (String(m.id).startsWith('r:')) {
+        setRemote((r) => ({ ...r, devices: r.devices.map((d) => (d.id !== m.remote?.device ? d : { ...d, threads: [m, ...d.threads.filter((x) => x.id !== m.id)].sort((a, b) => b.updatedAt - a.updatedAt) })) }));
+        return;
+      }
+      setThreads((l) => [m, ...l.filter((x) => x.id !== m.id)].sort((a, b) => b.updatedAt - a.updatedAt));
+    });
+    const offR = window.ike.onRateLimit(setLimits);
+    const provTimer = setInterval(refreshProv, 15000);
+    return () => { offM(); offR(); window.removeEventListener('focus', refreshProv); clearInterval(provTimer); };
+  }, []);
+  // Ctrl+B shows or hides the sessions list
+  useEffect(() => {
+    const onKey = (e) => { if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') { e.preventDefault(); saveSettings({ sessionsSide: !sideOpen }); } };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sideOpen]);
+
+  // show a session in the focused pane (or focus it if it's already on screen)
+  const show = (id) => {
+    setStarting(false);
+    setPanes((p) => {
+      const at = p.indexOf(id);
+      if (at >= 0) { setFocus(at); return p; }
+      if (!p.length) { setFocus(0); return [id]; }
+      const i = Math.min(focus, p.length - 1); const n = [...p]; n[i] = id; return n;
+    });
+  };
+  // add a session as another pane, up to four
+  const addSplit = (id, at) => {
+    setStarting(false);
+    setPanes((p) => {
+      if (p.includes(id)) { setFocus(p.indexOf(id)); return p; }
+      if (p.length >= 4) { const i = at ?? Math.min(focus, 3); const n = [...p]; n[i] = id; setFocus(i); return n; }
+      const n = [...p, id]; setFocus(n.length - 1); return n;
+    });
+  };
+  const closePane = (i) => setPanes((p) => { const n = p.filter((_, k) => k !== i); setFocus((f) => Math.max(0, Math.min(f >= i && f > 0 ? f - 1 : f, n.length - 1))); return n; });
+  const gone = (id) => { setThreads((l) => l.filter((x) => x.id !== id)); setPanes((p) => p.filter((x) => x !== id)); setFocus(0); };
+
+  useEffect(() => { if (focusThread?.id) show(focusThread.id); }, [focusThread]);
+  useEffect(() => { if (draft?.at) { setStartText(draft.text || ''); setStarting(true); } }, [draft]);
+
+  const newThread = () => setStarting(true);
+  // Only now does the session get created: first message sent from the start screen.
+  const startThread = async (fields, msg, items = []) => {
+    const t = await window.ike.threads.create(fields);
+    setThreads((l) => [t, ...l.filter((x) => x.id !== t.id)]);
+    pendingSend.current = { id: t.id, msg, items };
+    show(t.id);
+  };
+
+  const startRemote = async (device, args) => {
+    const t = await window.ike.remoteSessions.start(device, args);
+    setRemote((r) => ({ ...r, devices: r.devices.map((d) => (d.id !== device ? d : { ...d, threads: [t, ...d.threads.filter((x) => x.id !== t.id)] })) }));
+    setStartText('');
+    show(t.id);
+  };
+  const actions = {
+    open: show,
+    split: (id) => addSplit(id),
+    rename: (t) => setRenaming(t.id),
+    tuck: (t, on) => window.ike.threads.update(t.id, { tucked: on }),
+    pin: (t, on) => window.ike.threads.update(t.id, { pinned: on }),
+    editProject: (t) => setProjDlg(t),
+    remove: async (t) => { if (!confirm(`Delete "${t.title}"? Its files stay, only the chat goes.`)) return; await window.ike.threads.remove(t.id); gone(t.id); },
+  };
+
+  // Active at the top, then recently finished, then older ones (and ones you tucked away) folded away.
+  const olderDays = Math.max(1, Number(settings.threadsOlderDays) || 3);
+  const cutoff = Date.now() - olderDays * 86400000;
+  const isActive = (t) => t.status === 'working' || t.status === 'needs_you';
+  // Child sessions (started by an agent in another session) sit under their parent like a thread.
+  const byId = new Map(threads.map((t) => [t.id, t]));
+  // Projects keep their threads in their own side panel, not in this list.
+  const projectOf = (t) => { for (let p = t, i = 0; p && i < 6; i++) { if (p.kind === 'project') return p; p = p.parent ? byId.get(p.parent) : null; } return null; };
+  const inProject = (t) => t.kind !== 'project' && !!projectOf(t);
+  const kidsOf = new Map();
+  for (const t of threads) if (t.parent && byId.has(t.parent) && t.parent !== t.id && !inProject(t)) kidsOf.set(t.parent, [...(kidsOf.get(t.parent) || []), t]);
+  for (const k of kidsOf.values()) k.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  const allRoots = threads.filter((t) => !(t.parent && byId.has(t.parent) && t.parent !== t.id) && !inProject(t));
+  const pinned = allRoots.filter((t) => t.kind === 'project' || t.pinned).sort((a, b) => (b.kind === 'project') - (a.kind === 'project') || (a.createdAt || 0) - (b.createdAt || 0));
+  const roots = allRoots.filter((t) => !(t.kind === 'project' || t.pinned));
+  const projectKids = (p) => threads.filter((t) => t.id !== p.id && projectOf(t)?.id === p.id).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const treeActive = (t, d = 0) => isActive(t) || (d < 5 && (kidsOf.get(t.id) || []).some((k) => treeActive(k, d + 1)));
+  const treeTime = (t, d = 0) => Math.max(t.updatedAt || 0, ...(d < 5 ? (kidsOf.get(t.id) || []).map((k) => treeTime(k, d + 1)) : []));
+  const working = roots.filter((t) => treeActive(t));
+  const recent = roots.filter((t) => !treeActive(t) && !t.tucked && treeTime(t) >= cutoff);
+  const older = roots.filter((t) => !treeActive(t) && (t.tucked || treeTime(t) < cutoff));
+  const [kidsClosed, setKidsClosed] = useState(() => { try { return new Set(JSON.parse(localStorage.getItem('hearth.kidsClosed') || '[]')); } catch { return new Set(); } });
+  const toggleKids = (id) => setKidsClosed((s0) => { const n = new Set(s0); n.has(id) ? n.delete(id) : n.add(id); localStorage.setItem('hearth.kidsClosed', JSON.stringify([...n])); return n; });
+  const [olderOpen, setOlderOpen] = useState(() => localStorage.getItem('hearth.olderOpen') === '1');
+  const toggleOlder = () => setOlderOpen((o) => { localStorage.setItem('hearth.olderOpen', o ? '0' : '1'); return !o; });
+
+  const Row = (t, depth = 0) => {
+    const kids = depth < 5 ? kidsOf.get(t.id) || [] : [];
+    const closed = kidsClosed.has(t.id);
+    return (
+      <Fragment key={t.id}>
+        {RowOne(t, depth, kids, closed)}
+        {kids.length > 0 && !closed && <div className="tkids" style={{ '--depth': depth + 1 }}>{kids.map((k) => Row(k, depth + 1))}</div>}
+      </Fragment>
+    );
+  };
+  const RowOne = (t, depth, kids, closed) => renaming === t.id && !t.remote ? (
+    <div key={t.id} className="trow in renaming">
+      <input autoFocus defaultValue={t.title} aria-label="Session name" onFocus={(e) => e.target.select()}
+        onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); if (e.key === 'Escape') { e.target.value = t.title; e.target.blur(); } }}
+        onBlur={(e) => { const v = e.target.value.trim(); setRenaming(null); if (v && v !== t.title) window.ike.threads.update(t.id, { title: v }); }} />
+    </div>
+  ) : (
+    <button key={t.id} className={'trow in' + (depth ? ' child' : '') + (t.id === sel && !starting ? ' on' : panes.includes(t.id) && !starting ? ' shown' : '')} onClick={() => show(t.id)}
+      draggable onDragStart={(e) => { e.dataTransfer.setData('text/hearth-session', t.id); e.dataTransfer.effectAllowed = 'copy'; }}
+      onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, t, tucked: !!t.tucked, active: isActive(t), inSplit: panes.includes(t.id), full: panes.length >= 4 && !panes.includes(t.id) && false }); }}
+      title="Drag onto the chat to open it side by side. Right-click for more.">
+      <span className="t1">{kids.length > 0 && (
+          <span role="button" tabIndex={-1} className={'tkids-tog' + (closed ? '' : ' open')} title={closed ? `Show ${kids.length} child session${kids.length === 1 ? '' : 's'}` : 'Hide child sessions'}
+            onClick={(e) => { e.stopPropagation(); toggleKids(t.id); }}><Icon name="right" size={11} /></span>)}
+        {t.kind === 'project' ? <ProjectBadge t={t} size={18} /> : <span className={'dot ' + dotFor(t.status)} />}<span>{t.title}</span>
+        {t.kind === 'project' && t.status !== 'idle' && <span className={'dot ' + dotFor(t.status)} />}
+        {t.pinned && t.kind !== 'project' && <Icon name="pin" size={11} className="pin-ic" />}
+        {kids.length > 0 && closed && <span className="tkids-n">{kids.length}</span>}</span>
+      <span className={'t2' + (t.kind === 'project' ? ' pj' : '')}>{t.remote && <Icon name={t.remote.kind === 'cloud' ? 'cloud' : 'monitor'} size={11} className="loc-ic" />}
+        {t.kind === 'project' ? <span>Project · {(() => { const n = projectKids(t).length; return n + ' thread' + (n === 1 ? '' : 's'); })()}</span> : <>
+        <span title={workDir(t)}>{folderLabel(t)}</span><span>·</span><span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><ProviderIcon id={t.provider} size={12} />{providers[t.provider]?.label || t.provider}</span></>}
         <span className="when">{t.status === 'needs_you' ? 'needs you' : ago(t.updatedAt)}</span></span>
     </button>
   );
 
+  const split = panes.length > 1;
+  const paneShown = !split && !starting && (paneMode === 'open' || (paneMode === 'auto' && paneHas));
+  const dropProps = {
+    onDragOver: (e) => { if (e.dataTransfer.types.includes('text/hearth-session')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; if (!dragOver) setDragOver(true); } },
+    onDragLeave: (e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(false); },
+    onDrop: (e) => {
+      const id = e.dataTransfer.getData('text/hearth-session'); setDragOver(false);
+      if (!id) return; e.preventDefault();
+      // dropped onto a pane when four are open: that pane gets replaced
+      const el = e.target.closest?.('.tpane'); const at = el ? [...el.parentElement.children].indexOf(el) : undefined;
+      addSplit(id, at >= 0 ? at : undefined);
+    },
+  };
+
   return (
     <>
-      <aside className="side">
+      <aside className={'side sessions-side' + (sideOpen ? '' : ' closed')} aria-hidden={!sideOpen}>
         <div style={{ display: 'flex', gap: 8, padding: 12 }}>
-          <button className="btn new-session" style={{ flex: 1 }} onClick={newThread} disabled={starting}><Icon name="plus" /><span>New session</span></button>
+          <button className={'btn new-session' + (starting ? ' on' : '')} style={{ flex: 1 }} onClick={() => { if (!starting) newThread(); }} aria-current={starting ? 'page' : undefined}><Icon name="plus" /><span>New session</span></button>
+          <button className="iconbtn side-toggle" aria-label="Hide sessions" title="Hide sessions (Ctrl+B)" onClick={() => saveSettings({ sessionsSide: false })}><Icon name="sidebar" /></button>
         </div>
         <div className="side-scroll">
+          <div className={'pin-zone' + (pinOver ? ' over' : '')}
+            onDragOver={(e) => { if (e.dataTransfer.types.includes('text/hearth-session')) { e.preventDefault(); e.dataTransfer.dropEffect = 'link'; if (!pinOver) setPinOver(true); } }}
+            onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setPinOver(false); }}
+            onDrop={(e) => { const id = e.dataTransfer.getData('text/hearth-session'); setPinOver(false); if (id && !id.startsWith('r:')) { e.preventDefault(); e.stopPropagation(); window.ike.threads.update(id, { pinned: true }); } }}>
+            <div className="sub-h side-h pin-h" style={{ padding: '6px 8px 6px 14px' }}><Icon name="pin" size={11} />Pinned{pinned.length > 0 && <span className="n">{pinned.length}</span>}
+              <button className="iconbtn pin-new" title="New project" aria-label="New project" onClick={() => setProjDlg({})}><Icon name="plus" size={13} /></button></div>
+            {pinned.map((t) => Row(t))}
+            {!pinned.length && <div className="pin-empty">{pinOver ? 'Drop to pin it here' : 'Drag a session here to pin it, or make a project with +'}</div>}
+          </div>
+          {remote.devices.length > 0 && <div className="dev-h here"><Icon name="monitor" size={12} /><span>This device</span></div>}
           {working.length > 0 && <div className="kicker side-h" style={{ padding: '4px 14px 6px' }}><span className="live-dot" />Active<span className="n">{working.length}</span></div>}
-          {working.map(Row)}
+          {working.map((t) => Row(t))}
           {recent.length > 0 && <div className="sub-h side-h" style={{ padding: '12px 14px 6px' }}>Recent<span className="n">{recent.length}</span></div>}
-          {recent.map(Row)}
+          {recent.map((t) => Row(t))}
           {older.length > 0 && (
             <button className={'sub-h side-h older-h' + (olderOpen ? ' open' : '')} onClick={toggleOlder} aria-expanded={olderOpen}
-              title={`Threads not touched for ${olderDays} days. Change the number in Settings › General.`}>
-              <Icon name="right" size={12} className={'chev' + (olderOpen ? ' open' : '')} />Older than {olderDays} {olderDays === 1 ? 'day' : 'days'}<span className="n">{older.length}</span>
+              title={`Sessions not touched for ${olderDays} days, and ones you moved here. Change the number in Settings › General.`}>
+              <Icon name="right" size={12} className={'chev' + (olderOpen ? ' open' : '')} />Older<span className="n">{older.length}</span>
             </button>
           )}
-          {older.length > 0 && <div className={'collapse' + (olderOpen ? ' open' : '')} aria-hidden={!olderOpen}><div>{olderOpen && older.map(Row)}</div></div>}
-          {!threads.length && <div className="empty">No threads yet. Start one and pick a project folder.</div>}
+          {older.length > 0 && <div className={'collapse' + (olderOpen ? ' open' : '')} aria-hidden={!olderOpen}><div>{olderOpen && older.map((t) => Row(t))}</div></div>}
+          {!threads.length && <div className="empty">No sessions yet. Start one and pick a project folder.</div>}
+          {remote.devices.map((d) => {
+            const shut = devClosed.has(d.id);
+            const list = [...d.threads].sort((a, b) => (isActive(b) - isActive(a)) || (b.updatedAt || 0) - (a.updatedAt || 0));
+            return (
+              <Fragment key={d.id}>
+                <button className={'dev-h' + (shut ? '' : ' open')} onClick={() => toggleDev(d.id)} aria-expanded={!shut} title={d.online ? `Sessions on ${d.name}` : `${d.name} is offline`}>
+                  <Icon name="right" size={11} className={'chev' + (shut ? '' : ' open')} />
+                  <Icon name={d.kind === 'cloud' ? 'cloud' : 'monitor'} size={12} /><span className="nm">{d.name}</span>
+                  {d.kind === 'cloud' && <span className="dv-cloud">Cloud</span>}
+                  <span className={'dot ' + (d.online ? 'up' : '')} /><span className="n">{d.online ? list.length : 'offline'}</span>
+                </button>
+                {!shut && d.online && list.slice(0, 40).map((t) => Row(t))}
+                {!shut && d.online && !list.length && <div className="pin-empty">{d.error || 'No sessions there yet.'}</div>}
+              </Fragment>
+            );
+          })}
         </div>
         <SideFoot limits={limits} openSettings={openSettings} />
       </aside>
 
-      <main className="center">
-        {starting ? <StartScreen key={draft?.at || 0} settings={settings} saveSettings={saveSettings} providers={providers} recentCwd={draft?.cwd || threads[0]?.cwd} initialText={draft?.text || ''} onSend={startThread} />
-          : !thread ? <div className="empty" style={{ margin: 'auto' }}>Pick a thread or start a new one.</div> : (
-          <>
-            <div className="thead">
-              <h1 title={thread.title}>{thread.title}</h1>
-              <span className="chip folder-chip" title={workDir(thread)}><Icon name="folder" size={12} />{folderLabel(thread)}
-                {thread.work && <button className="chip-x" aria-label="Back to the project folder" title={'Back to ' + thread.cwd} disabled={busy} onClick={() => window.ike.threads.setWork(thread.id, '.')}><Icon name="x" size={11} /></button>}
-              </span>
-              <GitBar git={git} onOpen={() => { setPane('open'); setTabReq({ tab: 'diff', at: Date.now() }); }} />
-              <CostChip thread={thread} onClick={() => setCtxOpen(true)} />
-              {busy && <button className="btn ghost small" onClick={() => window.ike.threads.stop(thread.id)}><Icon name="stop" size={13} />Stop</button>}
-              <button className={'iconbtn' + (paneShown ? ' on' : '')} aria-label={paneShown ? 'Hide side panel' : 'Show side panel'} title={paneShown ? 'Hide diff / files panel' : 'Show diff / files panel'}
-                onClick={() => setPane(paneShown ? 'closed' : 'open')}><Icon name="panel" /></button>
-              <button className="iconbtn" aria-label="Delete thread" title="Delete thread" onClick={async () => {
-                if (!confirm('Delete this thread? Its files stay, only the chat goes.')) return;
-                await window.ike.threads.remove(thread.id);
-                setThreads((l) => l.filter((x) => x.id !== thread.id));
-                setSel(null);
-              }}><Icon name="trash" /></button>
-            </div>
-            <div className="msgs" ref={msgsRef}>
-              <div className="msgs-in">
-                {!thread.events.length && <div className="empty">Ask for anything in <code>{thread.cwd}</code></div>}
-                <Events events={thread.events} baseline={baseline.current} streaming={thread.status === 'working'} />
-                {thread.status === 'working' && (() => {
-                  const run = [...thread.events].reverse().find((e) => e.t === 'tool' && e.status === 'running');
-                  return <div className="m-done m-working enter"><AgentLoader tool={run?.name} size={22} /><ActivityText tool={run?.name} /></div>;
-                })()}
-              </div>
-            </div>
-            <Checklist items={thread.checklist} hidden={!!thread.checklistHidden} live={thread.status === 'working' || thread.status === 'needs_you'} />
-            <div className="composer">
-              <div className="composer-in">
-                <div className={'box' + (att.over ? ' drop-over' : '')} {...att.dropProps}>
-                  {slash.menu}
-                  <AttachChips att={att} />
-                  <label htmlFor="ask" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>Message</label>
-                  <textarea id="ask" rows={2} value={text} placeholder={busy ? 'Working... you can type the next message' : 'Ask, or tell it what to build'}
-                    onChange={(e) => setText(e.target.value)} onPaste={att.onPaste}
-                    onKeyDown={(e) => { if (slash.onKeyDown(e)) return; if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); sendNow(); } }} />
-                  <div className="box-bar">
-                    <AttachButton att={att} />
-                    <Dropdown compact up label="Provider" value={thread.provider} options={provOpts} disabled={busy} empty="Provider"
-                      onPick={(provider) => patch({ provider, model: (providers[provider]?.models.find((m) => !m.locked) || providers[provider]?.models[0])?.id || '' })} />
-                    <Dropdown compact up label="Model" value={thread.model} options={modelOpts} disabled={busy || !modelOpts.length} empty="Default model"
-                      onPick={(model) => patch({ model })} />
-                    <Dropdown compact up label="Permissions" value={thread.perm} options={permOptions()} disabled={busy}
-                      onPick={(perm) => patch({ perm })} />
-                    <EffortSlider value={thread.effort || 'high'} provider={thread.provider} disabled={busy} onChange={(effort) => patch({ effort })} />
-                    <span style={{ flex: 1 }} />
-                    <ContextMeter thread={thread} open={ctxOpen} setOpen={setCtxOpen} onCompact={() => window.ike.threads.compact(thread.id, '')} />
-                    {busy && !text.trim() && !att.files.length
-                      ? <button key="stop" className="btn small stop-btn swap" aria-label="Stop" title="Stop (Esc)" onClick={stopNow}><Icon name="stop" size={14} /></button>
-                      : <button key="send" className="btn small swap" aria-label="Send" onClick={sendNow} disabled={!text.trim() && !att.files.length}><Icon name="up" size={14} /></button>}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </>
+      <main className={'center' + (dragOver ? ' drag-over' : '')} {...dropProps}>
+        {starting ? <StartScreen key={draft?.at || 0} openSettings={openSettings} settings={settings} saveSettings={saveSettings} providers={providers} devices={remote.devices} onSendRemote={startRemote} recentCwd={draft?.cwd || threads[0]?.cwd} initialText={startText} onText={setStartText} onSend={async (...a) => { await startThread(...a); setStartText(''); }} />
+          : !panes.length ? <div className="empty" style={{ margin: 'auto' }}>Pick a session or start a new one.</div> : (
+          <div className={'panes n' + panes.length}>
+            {panes.map((id, i) => (
+              <ThreadPane key={id} id={id} providers={providers} detect={detect} openSettings={openSettings} pendingSend={pendingSend}
+                split={split} focused={i === Math.min(focus, panes.length - 1)} onFocus={() => setFocus(i)} onClose={() => closePane(i)} onGone={gone}
+                onClear={(t) => { setThreads((l) => [t, ...l.filter((x) => x.id !== t.id)]); show(t.id); }}
+                onThreadMeta={setFocusedThread} onGit={setGit} onRefresh={setRefreshKey}
+                setPane={setPane} paneShown={paneShown} setTabReq={setTabReq} />
+            ))}
+          </div>
         )}
+        {!sideOpen && <button className="side-reopen" aria-label="Show sessions" title="Show sessions (Ctrl+B)" onClick={() => saveSettings({ sessionsSide: true })}><Icon name="right" size={12} /></button>}
+        {dragOver && <div className="drop-hint"><Icon name="columns" size={22} /><span>{panes.length >= 4 ? 'Drop on a pane to swap it' : 'Drop to open side by side'}</span></div>}
       </main>
-      {thread && !starting && <RightPane thread={thread} git={git} refreshKey={refreshKey} tabReq={tabReq} mode={paneMode} onHas={setPaneHas} onClose={() => setPane('closed')} />}
+      {focusedThread && focusedThread.id === sel && !starting && !split && focusedThread.kind === 'project' && (
+        <ProjectSide project={focusedThread} kids={projectKids(focusedThread)} open={projThread} setOpen={setProjThread}
+          paneProps={{ providers, detect, openSettings, pendingSend, setPane, setTabReq }} />)}
+      {projDlg && <ProjectDialog initial={projDlg.id ? projDlg : null} settings={settings} saveSettings={saveSettings} onClose={() => setProjDlg(null)}
+        onSave={async (v) => {
+          if (projDlg.id) { await window.ike.threads.update(projDlg.id, v); return; }
+          const t = await window.ike.threads.create({ ...v, kind: 'project', pinned: true });
+          setThreads((l) => [t, ...l.filter((x) => x.id !== t.id)]); show(t.id);
+        }} />}
+      {focusedThread && focusedThread.id === sel && !starting && !split && focusedThread.kind !== 'project' && <RightPane thread={focusedThread} git={git} refreshKey={refreshKey} tabReq={tabReq} mode={paneMode} onHas={setPaneHas} onClose={() => setPane('closed')} />}
+      {menu && <RowMenu menu={menu} close={() => setMenu(null)} actions={actions} />}
       <Viewer />
     </>
   );

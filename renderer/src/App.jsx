@@ -12,11 +12,12 @@ import BootLoader from './BootLoader.jsx';
 import Wallpaper from './wallpaper.jsx';
 import { RemotePill, RemotePrompt, useRemote } from './views/Remote.jsx';
 import Devices from './views/Devices.jsx';
+import { CloudMemoriesAsk } from './cloud-memories.jsx';
 
 const TABS = [
   { id: 'overview', label: 'Overview', icon: 'dashboard' },
   { id: 'code', label: 'Code', icon: 'code' },
-  { id: 'devices', label: 'Devices', icon: 'app', remote: true },   // only while remote control is on and you are signed in
+  // (Devices is gone: other devices' and Cloud sessions are in the Code tab now, under their device)
 ];
 
 // Settings as a popup over the app (opened from the user menu or Ctrl+,).
@@ -91,7 +92,7 @@ export default function App() {
   const [settings, setSettings] = useState(null);
   const remote = useRemote();
   const showDevices = !!settings?.remoteControl && !!remote?.signedIn;
-  useEffect(() => { if (tab === 'devices' && settings && remote && !showDevices) setTab('overview'); }, [tab, showDevices, !!settings, !!remote]);
+  useEffect(() => { if (tab === 'devices') setTab('code'); }, [tab]);
   const [toast, setToast] = useState('');
   const dash = useDash();
   const [draft, setDraft] = useState(null);
@@ -164,6 +165,7 @@ export default function App() {
       </Guard></div>
       {settings && settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)}><Settings settings={settings} saveSettings={saveSettings} status={asStatus(dash)} focusSection={focusSection} /></SettingsModal>}
       <RemotePrompt settings={settings} />
+      <CloudMemoriesAsk settings={settings} />
       {toast && <div className="toast" role="alert">{toast}</div>}
     </div>
   );

@@ -33,7 +33,7 @@ export async function refresh(force = false) {
   if (!force && list && Date.now() - at < 120_000) return list;
   try {
     const d = await call('/models');
-    if (d?.data) { list = d.data.map(shape); at = Date.now(); if (d.usage) usage = { ...d.usage, at: Date.now() }; }
+    if (d?.data) { list = d.data.map(shape); const std = list.findIndex((m) => /^standard$/i.test(m.label) && !m.locked); if (std > 0) list.unshift(...list.splice(std, 1)); /* Standard is the default pick */ at = Date.now(); if (d.usage) usage = { ...d.usage, at: Date.now() }; }
   } catch { /* keep the last list */ }
   return models();
 }

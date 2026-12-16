@@ -145,9 +145,10 @@ export default function Settings({ settings, saveSettings, status, focusSection 
   const [secrets, setSecrets] = useState({});
   const [providers, setProviders] = useState({});
   useEffect(() => {
-    window.ike.providers.detect().then(setDetect);
-    window.ike.secrets.status().then(setSecrets);
-    window.ike.providers.list().then(setProviders);
+    const load = () => { window.ike.providers.detect().then(setDetect); window.ike.secrets.status().then(setSecrets); window.ike.providers.list().then(setProviders); };
+    load();
+    const t = setInterval(() => window.ike.providers.detect().then(setDetect), 4000); // notices an install or sign-in in another window
+    return () => clearInterval(t);
   }, []);
   const saveKey = async (id, v) => setSecrets(await window.ike.secrets.set(id, v));
   const cc = detect['claude-code'] || {};
@@ -179,9 +180,11 @@ export default function Settings({ settings, saveSettings, status, focusSection 
                 <span className="av"><ProviderIcon id="claude-code" size={20} /></span>
                 <div style={{ flex: 1, minWidth: 220 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 650, fontSize: 14.5 }}>Claude Code
-                    <span className={'chip ' + (cc.signedIn ? 'ok' : 'bad')}>{cc.signedIn ? 'Signed in' : 'Not signed in'}</span></div>
+                    <span className={'chip ' + (cc.signedIn ? 'ok' : 'bad')}>{cc.installed === false ? 'Not installed' : cc.signedIn ? 'Signed in' : 'Not signed in'}</span></div>
                   <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>Uses your Claude subscription through the Claude Agent SDK, with your CLAUDE.md, settings and MCP servers. Every tool call can stop for your OK.</div>
                 </div>
+                {cc.installed === false ? <button className="btn small" onClick={() => window.ike.claudeInstall()}><Icon name="download" size={13} />Install Claude Code</button>
+                  : !cc.signedIn ? <button className="btn small" onClick={() => window.ike.claudeLogin()}><Icon name="user" size={13} />Sign in</button> : null}
               </div>
               <div className="card prov">
                 <span className="av"><ProviderIcon id="codex" size={20} /></span>

@@ -19,7 +19,7 @@ let pushTimer = null, lastDisplay = null;
 const mainOf = () => { const w = getMain?.(); return w && !w.isDestroyed() ? w : null; };
 const mainFocused = () => { const w = mainOf(); return !!(w && w.isVisible() && !w.isMinimized() && w.isFocused()); };
 
-function corner() { const c = store.getSettings().overlayCorner; return ['off', 'top-left', 'top-right', 'bottom-left', 'bottom-right'].includes(c) ? c : 'bottom-right'; }
+function corner() { const c = store.getSettings().overlayCorner; return ['off', 'top-left', 'top-right', 'bottom-left', 'bottom-right'].includes(c) ? c : 'top-right'; }
 function wanted() {
   const s = store.getSettings();
   if (corner() === 'off' || !active.size) return false;
@@ -77,7 +77,7 @@ function ensure() {
     ...(parkedPosition() || {}),
     webPreferences: { preload: path.join(here, 'overlay-preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
-  win.setAlwaysOnTop(true, 'floating');
+  win.setAlwaysOnTop(true, 'screen-saver');   // same level as the popups: above normal and other always-on-top windows
   win.setIgnoreMouseEvents(true, { forward: true });   // click-through; the page tells us when the pointer is over a card
   hitting = false; ready = false; height = 0;
   win.loadFile(path.join(here, '..', 'dist', 'overlay.html'));
@@ -104,6 +104,18 @@ function place() {
   }
   win.setBounds({ x, y, width: WIDTH, height: h });
   if (!win.isVisible()) win.showInactive();
+  raise();
+}
+
+// Windows drops a hidden-then-shown window's topmost spot, and other always-on-top apps (the Claude app,
+// browsers in picture-in-picture) can land over it. Re-assert it on every show and every few seconds while
+// it's up, without taking focus.
+let raiseTimer = null;
+function raise() {
+  if (!win || win.isDestroyed() || !win.isVisible()) { clearInterval(raiseTimer); raiseTimer = null; return; }
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.moveTop();
+  if (!raiseTimer) raiseTimer = setInterval(raise, 3000);
 }
 
 // ---------- wiring ----------

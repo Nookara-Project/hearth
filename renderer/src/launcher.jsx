@@ -1,6 +1,6 @@
 // Quick prompt, Spotlight style: results show as you type (apps, parts of the
 // app, threads, quick actions, links, maths) and Enter opens the top one.
-// Claude only gets involved through the "Ask Claude" or "Delegate to Code" rows.
+// Claude only gets involved through the "Ask Agent" or "Delegate to Code" rows.
 // Searching happens here, on data sent once per open, so typing never waits.
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -184,7 +184,7 @@ function Launcher() {
         <div className="lx-foot">
           {chat
             ? <><span><kbd>↵</kbd> send</span><span><kbd>Ctrl N</kbd> new chat</span><span><kbd>Esc</kbd> {busy ? 'stop' : 'back to search'}</span></>
-            : <><span><kbd>↑↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>Ctrl ↵</kbd> Ask Claude</span><span><kbd>Alt ↵</kbd> Delegate to Code</span><span><kbd>@project</kbd> pick project</span></>}
+            : <><span><kbd>↑↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>Ctrl ↵</kbd> Ask Agent</span><span><kbd>Alt ↵</kbd> Delegate to Code</span><span><kbd>@project</kbd> pick project</span></>}
         </div>
       </div>
     </div>

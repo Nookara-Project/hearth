@@ -1,6 +1,7 @@
 // Settings > Notifications: what pops up, when, and for which services.
 import { useState } from 'react';
 import Icon from '../icons.jsx';
+import Dropdown from '../dropdown.jsx';
 
 export function Switch({ on, onChange, label }) {
   return (
@@ -55,9 +56,8 @@ export default function Notifications({ settings, saveSettings, status }) {
       <div className="card nrow-card">
         <div className="kicker" style={{ marginBottom: 4 }}>Working overlay</div>
         <div className="nrow"><div><b>Corner of the screen</b><span>A small card for each agent that is working or needs you. It fades away when none are.</span></div>
-          <select className="input" value={settings.overlayCorner || 'bottom-right'} onChange={(e) => saveSettings({ overlayCorner: e.target.value })} style={{ width: 140 }}>
-            {[['off', 'Off'], ['top-left', 'Top left'], ['top-right', 'Top right'], ['bottom-left', 'Bottom left'], ['bottom-right', 'Bottom right']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-          </select></div>
+          <Dropdown label="Corner" value={settings.overlayCorner || 'top-right'} onPick={(v) => saveSettings({ overlayCorner: v })}
+            options={[['top-right', 'Top right'], ['top-left', 'Top left'], ['bottom-right', 'Bottom right'], ['bottom-left', 'Bottom left'], ['off', 'Off: don\'t show it']].map(([value, label]) => ({ value, label }))} /></div>
         <div className="nrow"><div><b>Hide while Hearth is in front</b><span>You can already see the work in the app.</span></div><Switch on={settings.overlayHideFocused !== false} onChange={(v) => saveSettings({ overlayHideFocused: v })} label="Hide while Hearth is in front" /></div>
       </div>
 

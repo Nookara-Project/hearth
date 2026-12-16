@@ -15,6 +15,7 @@ import * as browser from './browser.js';
 import { providerUsage } from './agentkit.js';
 import * as notify from './notify.js';
 import { promptExtras } from './importer.js';
+import { MEMORY_TOOLS, memoryHandlers } from './recall.js';
 import { claudeExe } from './claude-bin.js';
 import * as dashboard from './dashboard.js';
 
@@ -262,6 +263,7 @@ function makeServer(action) {
   return createSdkMcpServer({
     name: 'app', version: '0.1.0', alwaysLoad: true, timeout: 120000,
     tools: [
+      ...MEMORY_TOOLS.map(([name, desc, , , shape]) => tool(name, desc, shape, safe(memoryHandlers()[name]))),
       tool('open_view', 'Open a part of Hearth and bring it to the front.',
         { view: z.enum(['overview', 'code', 'settings']), settings_section: z.enum(['providers', 'notifications', 'appearance', 'projects', 'general']).optional() },
         safe(async (a) => { showMain({ tab: a.view, section: a.settings_section }); action(`Opened ${a.view}${a.settings_section ? ' › ' + a.settings_section : ''}`); return 'done'; })),
@@ -349,6 +351,7 @@ async function runTurn(text, target) {
 
   const s = store.getSettings();
   let live = '';
+  const extras = promptExtras({ query: text });
   try {
     const q = query({
       prompt: text,
@@ -359,9 +362,9 @@ async function runTurn(text, target) {
         resume: session.id || undefined,
         tools: [],
         mcpServers: { app: makeServer(action) },
-        allowedTools: ['open_view', 'find_windows_apps', 'open_windows_app', 'open_url', 'list_threads', 'list_projects', 'start_thread', 'message_thread', 'status_summary', 'provider_usage', ...dashboard.TOOLS.map(([n]) => n)].map((n) => 'mcp__app__' + n),
+        allowedTools: ['memory_search', 'memory_read', 'open_view', 'find_windows_apps', 'open_windows_app', 'open_url', 'list_threads', 'list_projects', 'start_thread', 'message_thread', 'status_summary', 'provider_usage', ...dashboard.TOOLS.map(([n]) => n)].map((n) => 'mcp__app__' + n),
         settingSources: [],
-        systemPrompt: SYSTEM + (promptExtras() ? '\n\n' + promptExtras() : ''),
+        systemPrompt: SYSTEM + (extras ? '\n\n' + extras : ''),
         includePartialMessages: true,
         abortController: ac,
         canUseTool: async (name, input, opts) => {

@@ -119,7 +119,7 @@ export default function Devices() {
   const [opening, setOpening] = useState(false);
   const [newMode, setNewMode] = useState(false);
   const [opts, setOpts] = useState(null);
-  const [draft, setDraft] = useState({ project: '', provider: '', model: '' });
+  const [draft, setDraft] = useState({ project: '', provider: '', model: '', perm: '', newProject: '' });
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -207,7 +207,9 @@ export default function Devices() {
     const msg = text.trim(); if (!msg || busy) return;
     setBusy(true); setNotice('');
     if (newMode) {
-      const r = await cmd('start', { project: draft.project, provider: draft.provider, model: draft.model, text: msg });
+      const fresh = draft.project === '__new';
+      if (fresh && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(draft.newProject.trim())) { setBusy(false); return setErr('Name the new folder (letters, digits, - _ and . only).'); }
+      const r = await cmd('start', { ...(fresh ? { newProject: draft.newProject.trim() } : { project: draft.project }), provider: draft.provider, model: draft.model, ...(draft.perm ? { perm: draft.perm } : {}), text: msg });
       setBusy(false);
       if (!r.ok) return setErr(r.message || 'Could not start the thread');
       setErr(''); setText('');
@@ -236,15 +238,15 @@ export default function Devices() {
       setErr(''); setOpts(r.data);
       setDraft((d) => {
         const o = r.data;
-        const project = o.projects.some((p) => p.path === d.project) ? d.project : o.projects[0]?.path || '';
+        const project = o.projects.some((p) => p.path === d.project) ? d.project : o.projects[0]?.path || (o.newProjects ? '__new' : '');
         const prov = o.providers.find((p) => p.id === d.provider && p.available) || o.providers.find((p) => p.id === o.defaults.provider && p.available) || o.providers.find((p) => p.available);
         const model = prov?.models.some((m) => m.id === d.model) ? d.model : prov?.models.find((m) => m.id === o.defaults.model)?.id ?? prov?.models[0]?.id ?? '';
-        return { project, provider: prov?.id || '', model };
+        return { project, provider: prov?.id || '', model, perm: (o.perms || []).includes(o.defaults.perm) ? o.defaults.perm : '', newProject: d.newProject || '' };
       });
     }
   };
   const prov = opts?.providers.find((p) => p.id === draft.provider);
-  const canType = newMode ? !!opts?.projects.length && !!draft.provider : !!sel;
+  const canType = newMode ? (!!opts?.projects.length || !!opts?.newProjects) && !!draft.provider : !!sel;
 
   useEffect(() => {
     if (!running) return;
@@ -270,7 +272,7 @@ export default function Devices() {
           {none && <div className="dv-none">None yet</div>}
           {devices.map((d) => (
             <button key={d.id} className={'dv-dev' + (d.id === dev ? ' on' : '')} onClick={() => setDev(d.id)}>
-              <span className={'dot ' + (d.online ? 'up' : '')} /><span className="n">{d.name}</span><span className="st">{d.online ? 'Online' : 'Offline'}</span>
+              <span className={'dot ' + (d.online ? 'up' : '')} /><span className="n">{d.name}{d.kind === 'cloud' && <span className="dv-cloud" title="Hearth Cloud: a headless machine for agents"><Icon name="cloud" size={11} />Cloud</span>}</span><span className="st">{d.online ? 'Online' : 'Offline'}</span>
             </button>
           ))}
         </div>
@@ -298,9 +300,13 @@ export default function Devices() {
               {!opts ? <div className="muted-line">Asking {curDev.name} what is available...</div> : (
                 <>
                   <label className="dv-f"><span>Project</span>
-                    <select value={draft.project} disabled={!opts.projects.length} onChange={(e) => setDraft({ ...draft, project: e.target.value })}>
-                      {opts.projects.length ? opts.projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>) : <option>No projects saved on that PC</option>}
-                    </select><em>{opts.projects.length ? draft.project : 'Add one on that PC under Settings › Projects.'}</em></label>
+                    <select value={draft.project} disabled={!opts.projects.length && !opts.newProjects} onChange={(e) => setDraft({ ...draft, project: e.target.value })}>
+                      {opts.projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>)}
+                      {opts.newProjects && <option value="__new">New folder...</option>}
+                      {!opts.projects.length && !opts.newProjects && <option>No projects saved on that PC</option>}
+                    </select>{draft.project === '__new'
+                      ? <input className="dv-in" autoFocus placeholder="my-new-app" value={draft.newProject} spellCheck={false} onChange={(e) => setDraft({ ...draft, newProject: e.target.value })} />
+                      : <em>{opts.projects.length ? draft.project : 'Add one on that PC under Settings › Projects.'}</em>}</label>
                   <div className="dv-row2">
                     <label className="dv-f"><span>Provider</span>
                       <select value={draft.provider} onChange={(e) => { const p = opts.providers.find((x) => x.id === e.target.value); setDraft({ ...draft, provider: e.target.value, model: p?.models.find((m) => m.id === opts.defaults.model)?.id ?? p?.models[0]?.id ?? '' }); }}>
@@ -311,7 +317,11 @@ export default function Devices() {
                         {(prov?.models || []).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
                       </select></label>
                   </div>
-                  <p className="dv-hint"><Icon name="shield" size={14} />It starts with that PC's usual permission mode. Anything that needs approval waits for you to allow it here or on that PC.</p>
+                  {opts.perms && <label className="dv-f"><span>Permissions</span>
+                    <select value={draft.perm} onChange={(e) => setDraft({ ...draft, perm: e.target.value })}>
+                      {opts.perms.map((p) => <option key={p} value={p}>{({ supervised: 'Supervised: asks before edits and commands', edits: 'Edits allowed: asks before commands', full: 'Full access: never asks' })[p] || p}</option>)}
+                    </select></label>}
+                  <p className="dv-hint"><Icon name="shield" size={14} />{opts.kind === 'cloud' ? 'This is a Cloud machine: sessions can run in any mode, Full access included. Agents there know they have no screen and work through git, pushes and deploys.' : 'It starts with that PC\'s usual permission mode (never Full access from here). Anything that needs approval waits for you to allow it here or on that PC.'}</p>
                 </>
               )}
             </div></div>

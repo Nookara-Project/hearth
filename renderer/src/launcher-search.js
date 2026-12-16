@@ -88,10 +88,10 @@ export function search(raw, data) {
     const project = projectIn(q, data.projects || []);
     const text = project ? q.replace(/(^|\s)@[\w.\-]+/, ' ').trim() : q;
     const cwd = project?.path || data.defaultCwd;
-    out.push({ key: 'ask', kind: 'ask', title: 'Ask Claude', sub: `"${text}"`, icon: 'sparkle', group: 'Claude', kb: 'Ctrl ↵' });
-    out.push({ key: 'delegate', kind: 'delegate', title: 'Delegate to Code', sub: cwd ? `New thread in ${base(cwd)}${project ? '' : ' · type @project to change'}` : 'Add a project first', icon: 'code', group: 'Claude', kb: 'Alt ↵', cwd });
+    out.push({ key: 'ask', kind: 'ask', title: 'Ask Agent', sub: `"${text}"`, icon: 'sparkle', group: 'Agent', kb: 'Ctrl ↵' });
+    out.push({ key: 'delegate', kind: 'delegate', title: 'Delegate to Code', sub: cwd ? `New thread in ${base(cwd)}${project ? '' : ' · type @project to change'}` : 'Add a project first', icon: 'code', group: 'Agent', kb: 'Alt ↵', cwd });
     const last = data.threads.find((t) => !t.busy);
-    if (last) out.push({ key: 'send:' + last.id, kind: 'send', title: 'Send to ' + last.title, sub: 'Thread · ' + base(last.cwd), icon: 'send', group: 'Claude', id: last.id });
+    if (last) out.push({ key: 'send:' + last.id, kind: 'send', title: 'Send to ' + last.title, sub: 'Thread · ' + base(last.cwd), icon: 'send', group: 'Agent', id: last.id });
     out.push({ key: 'web', kind: 'web', title: `Search the web for "${q}"`, sub: 'DuckDuckGo', icon: 'search', group: 'Web' });
   }
   return out;

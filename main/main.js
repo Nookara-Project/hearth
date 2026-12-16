@@ -1,6 +1,7 @@
 import './rename.js'; // also run by boot.js first; harmless twice
 import { attachContextMenu } from './context-menu.js';
 import * as uploads from './uploads.js';
+import * as mockup from './mockup.js';
 import { app, BrowserWindow, ipcMain, dialog, shell, protocol } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -18,8 +19,10 @@ import * as importer from './importer.js';
 import * as dashboard from './dashboard.js';
 import * as nookara from './nookara.js';
 import * as noki from './noki.js';
+import { availability, refreshOllama } from './agentkit.js';
 import * as updater from './updater.js';
 import * as remote from './remote.js';
+import * as rproxy from './remote-proxy.js';
 import { claudeExePath } from './claude-bin.js';
 import * as telemetry from './telemetry.js';
 import { mainWindowOptions } from './window-opts.js';
@@ -91,7 +94,8 @@ handle('win:max', () => (win.isMaximized() ? win.unmaximize() : win.maximize()))
 handle('win:close', () => win.close());
 
 handle('settings:get', () => store.getSettings());
-handle('settings:set', (patch) => { const s = store.setSettings(patch); notify.settingsChanged(); nookara.settingsChanged(patch); if ('remoteControl' in patch) remote.reconcile(); return s; });
+let ollamaTimer = null;
+handle('settings:set', (patch) => { const s = store.setSettings(patch); if ('ollamaUrl' in patch) { clearTimeout(ollamaTimer); ollamaTimer = setTimeout(() => refreshOllama().catch(() => {}), 600); } notify.settingsChanged(); nookara.settingsChanged(patch); if ('remoteControl' in patch) remote.reconcile(); return s; });
 handle('remote:get', () => remote.status());
 handle('remote:set', (on) => remote.setEnabled(!!on));
 handle('remote:dismiss', () => remote.dismissPrompt());
@@ -99,11 +103,12 @@ handle('devices:list', () => remote.controlState());
 handle('devices:cmd', (device, op, args) => remote.controlCmd(device, op, args));
 handle('devices:unsub', (device, thread) => remote.controlUnsub(device, thread));
 handle('secrets:status', () => store.secretStatus());
-handle('secrets:set', (name, value) => { store.setSecret(name, value); return store.secretStatus(); });
+handle('secrets:set', (name, value) => { store.setSecret(name, value); if (name === 'nkai') refreshOllama().catch(() => {}); return store.secretStatus(); });
 
 handle('providers:list', async () => {
-  if (nookara.accessToken()) await noki.refresh().catch(() => {});
-  return   Object.fromEntries(Object.entries(threads.PROVIDERS).map(([id, p]) => [id, { label: p.label, how: p.how, models: p.models }]));
+  await Promise.all([nookara.accessToken() ? noki.refresh().catch(() => {}) : null, refreshOllama(30000).catch(() => {})]);
+  const av = availability();
+  return Object.fromEntries(Object.entries(threads.PROVIDERS).map(([id, p]) => [id, { label: p.label, how: p.how, models: p.models, ready: !!av[id]?.ready, why: av[id]?.why || '' }]));
 });
 handle('providers:detect', async () => ({ 'claude-code': claudeCode.detect(), codex: await codex.detect() }));
 handle('ratelimits:get', () => { threads.refreshClaudeUsage().catch(() => {}); return threads.getRateLimits(); });
@@ -126,15 +131,20 @@ handle('telemetry:info', () => ({ installId: telemetry.installId() }));
 handle('telemetry:reset', () => ({ installId: telemetry.resetId() }));
 
 handle('threads:list', () => threads.list());
-handle('threads:open', (id) => { const { state, ...t } = threads.open(id); return t; });
+handle('threads:open', (id) => { if (rproxy.isRemote(id)) return rproxy.open(id); const { state, ...t } = threads.open(id); return t; });
+handle('threads:close', (id) => { if (rproxy.isRemote(id)) rproxy.close(id); return true; });
+handle('remote:sessions', () => rproxy.list());
+handle('remote:options', (device) => rproxy.options(device));
+handle('remote:start', (device, args) => rproxy.start(device, args));
 handle('threads:create', (fields) => { const t = threads.create(fields); if (store.getSettings().autoProjectCards !== false && fields?.cwd) { try { dashboard.noteProject(fields.cwd); } catch { /* not a folder */ } } return t; });
-handle('threads:update', (id, patch) => threads.update(id, patch));
-handle('threads:compact', (id, focus) => { threads.compact(id, store.getSecret, String(focus || '').slice(0, 500)).catch((e) => sendToWin('toast', String(e.message || e))); return true; });
+handle('threads:update', (id, patch) => { if (rproxy.isRemote(id)) throw new Error('That session runs on another device: rename, delete and settings changes happen there.'); return threads.update(id, patch); });
+handle('threads:compact', (id, focus) => { if (rproxy.isRemote(id)) throw new Error('That session runs on another device: rename, delete and settings changes happen there.'); threads.compact(id, store.getSecret, String(focus || '').slice(0, 500)).catch((e) => sendToWin('toast', String(e.message || e))); return true; });
 handle('commands:claude', () => threads.claudeCommands());
-handle('threads:delete', (id) => threads.remove(id));
-handle('threads:stop', (id) => threads.stop(id));
-handle('threads:answer', (eventId, decision) => threads.answer(eventId, decision));
+handle('threads:delete', (id) => { if (rproxy.isRemote(id)) throw new Error('That session runs on another device: rename, delete and settings changes happen there.'); return threads.remove(id); });
+handle('threads:stop', (id) => (rproxy.isRemote(id) ? rproxy.stop(id) : threads.stop(id)));
+handle('threads:answer', (eventId, decision) => (rproxy.owns(eventId) ? rproxy.answer(eventId, decision) : threads.answer(eventId, decision)));
 handle('threads:send', async (id, text, items) => {
+  if (rproxy.isRemote(id)) return rproxy.sendText(id, String(text || ''), items);
   // Attachments are copied into Hearth's folder first (a bad file fails here, before anything is sent).
   const files = await uploads.stash(id, items);
   // Fire and forget: progress arrives as thread:event messages.
@@ -203,6 +213,7 @@ handle('account:signIn', async () => { try { return await nookara.signIn(); } ca
 handle('account:cancel', () => nookara.cancelSignIn());
 handle('account:signOut', () => nookara.signOut());
 handle('account:sync', () => nookara.syncNow());
+handle('cloudMemories:set', (on) => (on ? nookara.enableCloudMemories() : nookara.disableCloudMemories()));
 handle('update:get', () => updater.status());
 handle('update:install', () => updater.install());
 handle('update:check', () => updater.checkNow());
@@ -216,6 +227,14 @@ handle('claude:login', () => {
 });
 handle('setup:checks', () => setupChecks());
 handle('setup:claudeLogin', () => openClaudeLogin());
+// Claude Code isn't shipped inside Hearth: this runs Anthropic's own installer (claude.ai/install.ps1)
+// in a PowerShell window you can watch, then opens Claude Code's sign-in.
+handle('claude:install', () => {
+  const ps = "$ErrorActionPreference='Stop'; Write-Host 'Installing Claude Code (claude.ai/install.ps1)...'; irm https://claude.ai/install.ps1 | iex; " +
+    "Write-Host ''; Write-Host 'Done. Signing in to Claude Code next...'; & (Join-Path $env:USERPROFILE '.local\\bin\\claude.exe') auth login; Write-Host ''; Write-Host 'All set. You can close this window.'";
+  spawn('powershell.exe', ['-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+  return true;
+});
 handle('setup:codexLogin', () => openCodexLogin());
 handle('setup:done', () => { store.setSettings({ setupDone: true }); return true; });
 handle('browser:open', () => browser.show()); // the built-in Hearth Browser
@@ -264,6 +283,8 @@ function openCodexLogin() {
 // Installs from before 0.2 had no setup screen: mark them set up and keep the layout they had.
 function migrate() {
   const raw = store.rawSettings();
+  // 0.3.17: the working overlay moved to the top right by default (once; a corner you pick later stays)
+  if (raw && !raw.overlayMoved317) store.setSettings({ overlayMoved317: true, ...(raw.overlayCorner === 'bottom-right' || raw.overlayCorner === undefined ? { overlayCorner: 'top-right' } : {}) });
   if (!raw || raw.setupDone !== undefined) return;
   store.setSettings({ setupDone: true });
   if (!dashboard.exists()) dashboard.replace(dashboard.defaultLayout());
@@ -299,6 +320,17 @@ function serveWidget(req) {
   return new Response(html, { status: w ? 200 : 404, headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': WIDGET_CSP, 'cache-control': 'no-store' } });
 }
 
+// Agent mockups (show_mockup) load from ikemockup://m/<thread>/<event>?v=..&t=<theme> into a
+// sandboxed frame: the same strict no-network CSP as a header, the theme + bridge put in front.
+function serveMockup(req) {
+  const u = new URL(req.url);
+  const [, threadId, evId] = u.pathname.split('/');
+  const html = u.hostname === 'm' && threadId && evId ? threads.mockupHtml(threadId, evId) : null;
+  const body = html == null ? '' : mockup.compose(html, mockup.themeFromQuery(u.searchParams.get('t')));
+  return new Response(body, { status: html == null ? 404 : 200, headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': mockup.CSP, 'cache-control': 'no-store' } });
+}
+handle('mockup:save', (threadId, evId, theme) => threads.saveMockup(String(threadId), String(evId), theme));
+
 if (!app.requestSingleInstanceLock()) app.quit();
 // ikedesktop:// links (Nookara sign-in from your browser) start a second Hearth, which hands
 // its command line here and quits.
@@ -315,6 +347,7 @@ app.on('before-quit', () => { app.isQuitting = true; });
 app.whenReady().then(() => {
   telemetry.start();
   protocol.handle('ikewidget', serveWidget);
+  protocol.handle('ikemockup', serveMockup);
   try { migrate(); } catch (e) { console.error("migrate failed", e); }
   createWindow();
   notify.init({
@@ -322,6 +355,16 @@ app.whenReady().then(() => {
     getMain: () => win,
     navigate: (nav) => sendToWin('navigate', nav),
     onSettingsChanged: () => sendToWin('settings:changed', store.getSettings()),
+    // "Fix it" on a service down popup: a new session with your defaults, sent right away
+    startFix: (prompt) => {
+      const s = store.getSettings();
+      const recent = threads.list().find((m) => m.cwd && fs.existsSync(m.cwd))?.cwd;
+      const cwd = (s.defaultFolder && fs.existsSync(s.defaultFolder) && s.defaultFolder) || recent || s.projects?.[0]?.path || os.homedir();
+      const t = threads.create({ cwd, title: 'Fix: ' + (prompt.match(/^- ([^(:[\n]+)/m)?.[1]?.trim() || 'service down') });
+      threads.sendMessage(t.id, prompt, store.getSecret).catch((e) => notify.push({ kind: 'codeError', level: 'bad', title: 'Could not start the fix', body: String(e.message || e), tab: 'code', threadId: t.id }, { force: true }));
+      sendToWin('navigate', { tab: 'code', threadId: t.id });
+      const w = win; if (w && !w.isDestroyed()) { if (w.isMinimized()) w.restore(); w.show(); w.focus(); }
+    },
   });
   refreshAccent();
   setInterval(refreshAccent, 5 * 60000);
@@ -335,6 +378,7 @@ app.whenReady().then(() => {
   remote.events.on('status', (s) => sendToWin('remote:status', s));
   remote.events.on('settings', () => sendToWin('settings:changed', store.getSettings()));
   remote.control.on('msg', (m) => sendToWin('devices:msg', m));
+  rproxy.init(sendToWin);
   remote.events.on('toast', (m) => sendToWin('toast', m));
   nookara.events.on('changed', () => remote.reconcile());
   remote.init();

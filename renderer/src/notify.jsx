@@ -37,6 +37,7 @@ function Card({ it, onGone }) {
   const left = useRef(it.seconds * 1000);
   const started = useRef(Date.now());
   const leave = (open) => { if (leaving) return; setLeaving(true); setTimeout(() => onGone(it.id, open), 220); };
+  const fix = () => { if (leaving) return; setLeaving(true); setTimeout(() => { window.notify.fix(it.id); onGone(it.id, null); }, 220); };
 
   useEffect(() => {
     if (hover || leaving) return;
@@ -61,7 +62,8 @@ function Card({ it, onGone }) {
       </div>
       <span className="n-timer" style={{ animationDuration: it.seconds + 's', animationPlayState: hover ? 'paused' : 'running' }} />
       <div className="n-btns">
-        <button className="go" onClick={() => leave(true)}>{openLabel}</button>
+        {it.fix?.length > 0 && <button className="go fix" onClick={fix} title="Starts a new session with your default settings and asks it to find and fix this"><Icon name="sparkle" size={13} />Fix it</button>}
+        <button className={it.fix?.length ? undefined : 'go'} onClick={() => leave(true)}>{openLabel}</button>
         <button onClick={() => leave(false)}>Dismiss</button>
       </div>
     </div>

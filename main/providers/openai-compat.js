@@ -2,6 +2,8 @@
 // OpenAI (ChatGPT API key), OpenRouter, and your own Ollama (or any OpenAI-compatible server).
 // Same tools and approvals as the Anthropic runner.
 import { TOOL_DEFS, needsApproval, runTool, summarize, SYSTEM_PROMPT } from '../tools.js';
+import { loopGuard } from '../loop-guard.js';
+import { lightInput } from '../mockup.js';
 import { openaiContent } from '../uploads.js';
 import { getSettings } from '../store.js';
 import * as noki from '../noki.js';
@@ -17,7 +19,13 @@ export const ENDPOINTS = {
 const toFn = (defs) => defs.map((d) => ({ type: 'function', function: { name: d.name, description: d.description, parameters: d.schema } }));
 const tools = toFn(TOOL_DEFS);
 
-export async function run({ thread, text, files, emit, ask, signal, uid, getKey, agentTools, extras, onContext }) {
+export async function run({ thread, text, files, emit, ask, signal, uid, getKey, agentTools, extras, onContext, onInput }) {
+  // Messages sent while it works go in at the next step (after the tools that are running), not at the end of the turn.
+  const late = [];
+  let open = true;
+  onInput?.((more, moreFiles) => { if (!open) return false; late.push({ text: more, files: moreFiles || [] }); return true; });
+  const takeLate = () => { const l = late.splice(0); return l.length ? { role: 'user', content: openaiContent('[Sent by the user while you were working. Take it into account now:]\n' + l.map((x) => x.text).filter(Boolean).join('\n\n'), l.flatMap((x) => x.files)) } : null; };
+  try {
   const ep = ENDPOINTS[thread.provider];
   const apiKey = ep.account ? accessToken() : getKey(ep.key) || (ep.optionalKey ? 'ollama' : '');
   const base = (ep.base || getSettings().ollamaUrl || 'http://localhost:11434/v1').replace(/\/+$/, '');
@@ -27,6 +35,7 @@ export async function run({ thread, text, files, emit, ask, signal, uid, getKey,
   history.push({ role: 'user', content: openaiContent(text, files) });
 
   let cost = 0, hasCost = false, tokIn = 0, tokOut = 0;
+  const guard = loopGuard();
   for (let turn = 0; turn < 60; turn++) {
     if (signal.aborted) return;
     const res = await fetch(base + '/chat/completions', {
@@ -54,6 +63,9 @@ export async function run({ thread, text, files, emit, ask, signal, uid, getKey,
 
     const calls = msg.tool_calls || [];
     if (!calls.length) {
+      const more = takeLate();
+      if (more) { history.push(more); continue; }
+      open = false;
       emit.add({ t: 'done', id: uid(), turnCost: hasCost ? cost : (thread.provider === 'nkai' ? 0 : undefined), usage: { input: tokIn, output: tokOut } });
       return;
     }
@@ -62,7 +74,7 @@ export async function run({ thread, text, files, emit, ask, signal, uid, getKey,
       try { input = JSON.parse(c.function.arguments || '{}'); } catch { input = { _raw: c.function.arguments }; }
       const name = c.function.name;
       const id = uid();
-      emit.add({ t: 'tool', id, name, summary: summarize(name, input), input, status: 'running' });
+      emit.add({ t: 'tool', id, name, summary: summarize(name, input), input: lightInput(name, input), status: 'running' });
       const allow = (thread.state.allow ||= []);
       if (needsApproval(name, thread.perm) && !allow.includes(name)) {
         const answer = await ask({ tool: name, summary: summarize(name, input), input }, signal);
@@ -73,12 +85,20 @@ export async function run({ thread, text, files, emit, ask, signal, uid, getKey,
         }
         if (answer === 'always') allow.push(name);
       }
+      const no = guard.check(name, input);
+      if (no) { emit.update(id, { status: 'error', output: no }); history.push({ role: 'tool', tool_call_id: c.id, content: no }); continue; }
       const r = agentTools?.has(name)
         ? await agentTools.run(name, input, (line) => emit.update(id, { output: line }))
         : await runTool(name, input, thread.cwd, signal, thread.work ? path.join(thread.cwd, thread.work) : thread.cwd);
+      guard.note(name, input, r.ok, r.text);
       emit.update(id, { status: r.ok ? 'done' : 'error', output: r.text.slice(0, 8000), ...(r.diff ? { diff: r.diff } : {}) });
       history.push({ role: 'tool', tool_call_id: c.id, content: r.text });
     }
+    const more = takeLate();
+    if (more) history.push(more);
+    const stop = guard.stuck();
+    if (stop) { emit.add({ t: 'error', id: uid(), text: stop }); emit.add({ t: 'done', id: uid(), turnCost: hasCost ? cost : (thread.provider === 'nkai' ? 0 : undefined), usage: { input: tokIn, output: tokOut } }); return; }
   }
   emit.add({ t: 'error', id: uid(), text: 'Stopped after 60 steps.' });
+  } finally { open = false; }
 }

@@ -1,11 +1,13 @@
-// Hearth's own installer window (Hearth was called Ike Desktop before 0.3.0). It carries the normal electron-builder setup inside
-// itself (appended after the exe, see build.mjs), runs it silently and shows the progress in
+// Hearth's own installer window (Hearth was called Ike Desktop before 0.3.0). It downloads the newest electron-builder setup
+// from cdn.nookara.cc (or, in an offline build, carries it appended after the exe, see build.mjs), runs it silently and shows the progress in
 // Ike Desktop's look. The inner setup still does the real work (files, shortcuts, uninstaller,
 // updates), so auto updates keep working exactly as before.
 // Built with the C# 5 compiler that ships with Windows (.NET Framework 4.x), nothing to install.
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Security.Cryptography;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -26,6 +28,19 @@ static class Program {
     // itself calls it during an update (/S ... _?=dir), just hand the call to the real uninstaller.
     foreach (var a in args) if (a == "/S" || a.StartsWith("_?=")) return Uninstall.Passthrough(args);
     if (Array.IndexOf(args, "--uninstall") >= 0 && Array.IndexOf(args, "--relocated") < 0) return Uninstall.Relocate(args);
+    // test only: download the newest setup into a folder and check it, no window, nothing installed
+    int dl = Array.IndexOf(args, "--download-test");
+    if (dl >= 0 && dl + 1 < args.Length) {
+      try {
+        var t = new Setup(true);
+        t.ReadFeed();
+        string dest = System.IO.Path.Combine(args[dl + 1], t.webFile ?? "none.exe");
+        var sw = Stopwatch.StartNew();
+        t.Download(dest);
+        File.WriteAllText(System.IO.Path.Combine(args[dl + 1], "result.txt"), "ok " + t.version + " " + t.webFile + " " + new FileInfo(dest).Length + " bytes in " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s");
+        return 0;
+      } catch (Exception e) { File.WriteAllText(System.IO.Path.Combine(args[dl + 1], "result.txt"), "fail " + e.Message); return 1; }
+    }
     var app = new Application();
     app.ShutdownMode = ShutdownMode.OnMainWindowClose;
     Setup s;
@@ -42,9 +57,13 @@ static class Program {
 
 class Setup {
   public Window Window;
-  string self, version = "0.0.0", installedVersion;
+  string self, installedVersion;
+  internal string version = "0.0.0";
   long payloadOffset, payloadLength, unpacked = 700L * 1024 * 1024;
-  bool demo, offscreen, auto, busy, optionsOpen, uninstall, removedData;
+  bool demo, offscreen, auto, busy, optionsOpen, uninstall, removedData, web;
+  const string Feed = "https://cdn.nookara.cc/hearth/";
+  internal string webFile, webSha;
+  long webSize;
   string shots, dirArg;
   double target, shown;
   DispatcherTimer tick;
@@ -52,6 +71,7 @@ class Setup {
 
   static readonly string[] Pages = { "PageWelcome", "PageInstall", "PageDone", "PageError" };
 
+  internal Setup(bool headless) { web = true; } // --download-test only
   public Setup(string[] args) {
     for (int i = 0; i < args.Length; i++) {
       string a = args[i];
@@ -64,6 +84,7 @@ class Setup {
     }
     self = Assembly.GetExecutingAssembly().Location;
     if (!ReadPayload() && !demo && !uninstall) throw new Exception("The app files are missing from this installer.");
+    if (web && !demo && !uninstall) ReadFeed();
 
     using (var s = Res("ui.xaml")) Window = (Window)XamlReader.Load(s);
     Img("Bg").Source = Bitmap("bg.png");
@@ -81,7 +102,7 @@ class Setup {
 
     Text("Kicker").Text = (installedVersion != null ? (installedVersion == version ? "REINSTALL " : "UPDATE TO ") : "VERSION ") + version;
     Text("InstallText").Text = installedVersion != null ? (installedVersion == version ? "Reinstall" : "Update") : "Install";
-    Text("SizeNote").Text = "About " + Math.Round(unpacked / 1048576.0 / 10) * 10 + " MB. No admin rights needed." + (installedVersion != null ? " You have " + installedVersion + " now." : "");
+    Text("SizeNote").Text = (web ? "Downloads about " + Math.Max(1, Math.Round((webSize > 0 ? webSize : unpacked / 2.6) / 1048576.0 / 10) * 10) + " MB. " : "About " + Math.Round(unpacked / 1048576.0 / 10) * 10 + " MB. ") + "No admin rights needed." + (installedVersion != null ? " You have " + installedVersion + " now." : "");
 
     if (uninstall) UninstallTexts(dir);
     Btn("CloseBtn").Click += delegate { if (!busy) Window.Close(); };
@@ -128,7 +149,62 @@ class Setup {
       if (parts.Length > 1) long.TryParse(parts[1], out unpacked);
       payloadLength = setupLen;
       payloadOffset = f.Length - 20 - metaLen - setupLen;
+      web = setupLen == 0;
       return payloadOffset > 0;
+    }
+  }
+
+  // latest.yml (electron-builder's update feed): the newest version and its setup file. If the feed can't be
+  // reached now, the version built into this installer shows and the download tries again on Install.
+  internal void ReadFeed() {
+    try {
+      string yml = Get(Feed + "latest.yml", 5000);
+      foreach (var raw in yml.Split('\n')) {
+        string line = raw.Trim();
+        if (line.StartsWith("version:")) version = line.Substring(8).Trim().Trim('\'', '"');
+        else if (line.StartsWith("- url:") && webFile == null) webFile = line.Substring(6).Trim().Trim('\'', '"');
+        else if (line.StartsWith("sha512:") && webSha == null) webSha = line.Substring(7).Trim().Trim('\'', '"');
+        else if (line.StartsWith("size:") && webSize == 0) long.TryParse(line.Substring(5).Trim(), out webSize);
+      }
+    } catch { }
+  }
+  static void Tls() {
+    try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12 | (SecurityProtocolType)12288; } catch { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; }
+  }
+  static string Get(string url, int timeout) {
+    Tls();
+    var req = (HttpWebRequest)WebRequest.Create(url + "?t=" + DateTime.UtcNow.Ticks);
+    req.Timeout = timeout; req.UserAgent = "Hearth-Installer"; req.AutomaticDecompression = DecompressionMethods.GZip;
+    using (var res = req.GetResponse()) using (var r = new StreamReader(res.GetResponseStream())) return r.ReadToEnd();
+  }
+  // Downloads the setup into dest with progress from 1% to 30%, then checks it against latest.yml's sha512.
+  internal void Download(string dest) {
+    if (webFile == null) { ReadFeed(); if (webFile == null) throw new Exception("Couldn't reach cdn.nookara.cc to download Hearth. Check your internet connection and try again."); }
+    if (webFile.IndexOf('/') >= 0 || webFile.IndexOf('\\') >= 0 || !webFile.EndsWith(".exe")) throw new Exception("The download list looks wrong. Try again later.");
+    Tls();
+    var req = (HttpWebRequest)WebRequest.Create(Feed + Uri.EscapeDataString(webFile));
+    req.Timeout = 30000; req.ReadWriteTimeout = 60000; req.UserAgent = "Hearth-Installer";
+    using (var res = (HttpWebResponse)req.GetResponse())
+    using (var src = res.GetResponseStream())
+    using (var dst = File.Create(dest))
+    using (var sha = SHA512.Create()) {
+      long total = res.ContentLength > 0 ? res.ContentLength : webSize, got = 0;
+      var buf = new byte[1 << 16];
+      var t0 = DateTime.Now; var shown = DateTime.MinValue;
+      for (int n; (n = src.Read(buf, 0, buf.Length)) > 0;) {
+        dst.Write(buf, 0, n);
+        sha.TransformBlock(buf, 0, n, null, 0);
+        got += n;
+        if ((DateTime.Now - shown).TotalMilliseconds > 150 && total > 0) {
+          shown = DateTime.Now;
+          double secs = Math.Max(0.5, (DateTime.Now - t0).TotalSeconds), rate = got / secs;
+          string eta = rate > 0 ? Math.Max(1, (int)Math.Ceiling((total - got) / rate)) + " s left" : "";
+          Stage(1 + 29.0 * got / total, "Downloading", (got / 1048576) + " of " + (total / 1048576) + " MB \u00b7 " + (rate / 1048576).ToString("0.0") + " MB/s \u00b7 " + eta);
+        }
+      }
+      sha.TransformFinalBlock(buf, 0, 0);
+      if (total > 0 && got != total) throw new Exception("The download stopped part way. Try again.");
+      if (!string.IsNullOrEmpty(webSha) && Convert.ToBase64String(sha.Hash) != webSha) throw new Exception("The download didn't match what cdn.nookara.cc lists. Try again.");
     }
   }
 
@@ -161,7 +237,7 @@ class Setup {
   Button Btn(string n) { return (Button)Find(n); }
   static Duration Ms(int ms) { return new Duration(TimeSpan.FromMilliseconds(ms)); }
   static IEasingFunction Out() { return new CubicEase { EasingMode = EasingMode.EaseOut }; }
-  void UI(Action a) { Window.Dispatcher.BeginInvoke(a); }
+  void UI(Action a) { if (Window != null) Window.Dispatcher.BeginInvoke(a); }
 
   static void Rise(FrameworkElement el, int delay, double from) {
     var tt = new TranslateTransform(0, from);
@@ -258,6 +334,8 @@ class Setup {
     try {
       Directory.CreateDirectory(tmp);
       string inner = System.IO.Path.Combine(tmp, "Hearth-Setup-" + version + ".exe");
+      if (web) { Stage(1, "Downloading", "Connecting to cdn.nookara.cc"); Download(inner); }
+      else {
       Stage(1, "Unpacking", null);
       using (var src = File.OpenRead(self))
       using (var dst = File.Create(inner)) {
@@ -269,8 +347,9 @@ class Setup {
           if (n <= 0) throw new IOException("This installer is cut short. Download it again.");
           dst.Write(buf, 0, n);
           left -= n;
-          Stage(1 + 7.0 * (payloadLength - left) / payloadLength, null, null);
+          Stage(1 + 29.0 * (payloadLength - left) / payloadLength, null, null);
         }
+      }
       }
 
       string lnk = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Hearth.lnk");
@@ -285,11 +364,11 @@ class Setup {
         double secs = (DateTime.Now - t0).TotalSeconds;
         if (!cleared) {
           if (size < before / 2 || secs > 25) cleared = true;
-          Stage(8 + Math.Min(6, secs / 3), installedVersion != null ? "Closing and removing " + installedVersion : "Getting ready", " ");
+          Stage(30 + Math.Min(4, secs / 3), installedVersion != null ? "Closing and removing " + installedVersion : "Getting ready", " ");
           continue;
         }
         double frac = Math.Min(1, (double)size / unpacked);
-        Stage(10 + 86 * frac, frac < 0.985 ? "Copying files" : "Finishing up", (size / 1048576) + " of " + (unpacked / 1048576) + " MB");
+        Stage(34 + 62 * frac, frac < 0.985 ? "Copying files" : "Finishing up", (size / 1048576) + " of " + (unpacked / 1048576) + " MB");
       }
       if (p.ExitCode != 0) throw new Exception("The setup stopped (code " + p.ExitCode + "). If Hearth or Ike Desktop is open, close it and try again.");
       if (!File.Exists(System.IO.Path.Combine(dir, "Hearth.exe"))) throw new Exception("The setup finished but Hearth isn't in " + dir + ". Try a folder you can write to.");

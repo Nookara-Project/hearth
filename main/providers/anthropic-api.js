@@ -3,6 +3,8 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { anthropicContent } from '../uploads.js';
 import { TOOL_DEFS, needsApproval, runTool, summarize, SYSTEM_PROMPT } from '../tools.js';
+import { loopGuard } from '../loop-guard.js';
+import { lightInput } from '../mockup.js';
 
 export const MODELS = [
   { id: 'claude-opus-5-5', label: 'Opus 5.5' },
@@ -31,13 +33,25 @@ const toAnthropic = (defs) => defs.map((d) => ({
 }));
 const tools = toAnthropic(TOOL_DEFS);
 
-export async function run({ thread, text, files, emit, ask, signal, uid, getKey, agentTools, extras, onContext }) {
+export async function run({ thread, text, files, emit, ask, signal, uid, getKey, agentTools, extras, onContext, onInput }) {
+  // Messages sent while it works go in at the next step (after the tools that are running), not at the end of the turn.
+  const late = [];
+  let open = true;
+  onInput?.((more, moreFiles) => { if (!open) return false; late.push({ text: more, files: moreFiles || [] }); return true; });
+  const lateBlocks = () => {
+    const l = late.splice(0);
+    if (!l.length) return [];
+    const c = anthropicContent('[Sent by the user while you were working. Take it into account now:]\n' + l.map((x) => x.text).filter(Boolean).join('\n\n'), l.flatMap((x) => x.files));
+    return typeof c === 'string' ? [{ type: 'text', text: c }] : c;
+  };
+  try {
   const apiKey = getKey('anthropic');
   if (!apiKey) throw new Error('No Anthropic API key yet. Add one in Settings > Providers.');
   const client = new Anthropic({ apiKey });
   const allTools = agentTools ? [...tools, ...toAnthropic(agentTools.defs)] : tools;
   const history = (thread.state.messages ||= []);
   history.push({ role: 'user', content: anthropicContent(text, files) });
+  const guard = loopGuard();
 
   let retries = 0;
   let cost = 0, tokIn = 0, tokOut = 0;
@@ -94,6 +108,9 @@ export async function run({ thread, text, files, emit, ask, signal, uid, getKey,
     const uses = msg.content.filter((b) => b.type === 'tool_use');
     if (msg.stop_reason === 'pause_turn') continue;
     if (!uses.length || msg.stop_reason === 'end_turn') {
+      const more = lateBlocks();
+      if (more.length) { history.push({ role: 'user', content: more }); continue; }
+      open = false;
       emit.add({ t: 'done', id: uid(), turnCost: PRICES[thread.model] ? cost : undefined, usage: { input: tokIn, output: tokOut } });
       return;
     }
@@ -101,8 +118,10 @@ export async function run({ thread, text, files, emit, ask, signal, uid, getKey,
 
     const results = [];
     for (const u of uses) {
+      const no = guard.check(u.name, u.input);
+      if (no) { emit.add({ t: 'tool', id: uid(), name: u.name, summary: summarize(u.name, u.input), input: lightInput(u.name, u.input), status: 'error', output: no }); results.push({ type: 'tool_result', tool_use_id: u.id, is_error: true, content: no }); continue; }
       const id = uid();
-      emit.add({ t: 'tool', id, name: u.name, summary: summarize(u.name, u.input), input: u.input, status: 'running' });
+      emit.add({ t: 'tool', id, name: u.name, summary: summarize(u.name, u.input), input: lightInput(u.name, u.input), status: 'running' });
       const allow = (thread.state.allow ||= []);
       if (needsApproval(u.name, thread.perm) && !allow.includes(u.name)) {
         const answer = await ask({ tool: u.name, summary: summarize(u.name, u.input), input: u.input }, signal);
@@ -116,11 +135,15 @@ export async function run({ thread, text, files, emit, ask, signal, uid, getKey,
       const r = agentTools?.has(u.name)
         ? await agentTools.run(u.name, u.input, (line) => emit.update(id, { output: line }))
         : await runTool(u.name, u.input, thread.cwd, signal, thread.work ? path.join(thread.cwd, thread.work) : thread.cwd);
+      guard.note(u.name, u.input, r.ok, r.text);
       emit.update(id, { status: r.ok ? 'done' : 'error', output: r.text.slice(0, 8000), ...(r.diff ? { diff: r.diff } : {}) });
       results.push({ type: 'tool_result', tool_use_id: u.id, is_error: !r.ok, content: r.text });
     }
     // All results go back in one user message, so parallel calls keep working.
-    history.push({ role: 'user', content: results });
+    history.push({ role: 'user', content: [...results, ...lateBlocks()] });
+    const stop = guard.stuck();
+    if (stop) { emit.add({ t: 'error', id: uid(), text: stop }); emit.add({ t: 'done', id: uid(), turnCost: PRICES[thread.model] ? cost : undefined, usage: { input: tokIn, output: tokOut } }); return; }
   }
   emit.add({ t: 'error', id: uid(), text: 'Stopped after 60 steps.' });
+  } finally { open = false; }
 }

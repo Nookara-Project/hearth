@@ -17,6 +17,8 @@ import * as threads from './threads.js';
 import * as nookara from './nookara.js';
 import * as claudeCode from './providers/claude-code.js';
 import * as codex from './providers/codex.js';
+import { availability } from './agentkit.js';
+import { isCloud, cloudName, workspaceDir } from './cloud.js';
 
 export const events = new EventEmitter();
 const DEFAULT_URL = 'wss://ai.nookara.cc/api/remote/hearth';
@@ -75,7 +77,7 @@ function connect() {
   rx = Date.now();
   sock.onopen = () => {
     if (my !== gen) return;
-    sendRaw({ t: 'hello', token, deviceId: deviceId(), name: os.hostname(), version: app.getVersion() });
+    sendRaw({ t: 'hello', token, deviceId: deviceId(), name: isCloud() ? cloudName() : os.hostname(), version: app.getVersion(), kind: isCloud() ? 'cloud' : 'desktop', platform: process.platform });
   };
   sock.onmessage = (m) => { if (my === gen) { rx = Date.now(); onMessage(m.data); } };
   sock.onerror = () => {};
@@ -233,25 +235,29 @@ function active() {
 
 async function options() {
   const s = store.getSettings();
-  const sec = store.secretStatus();
-  const cc = claudeCode.detect(), cx = await codex.detect();
-  const ok = {
-    'claude-code': [!!cc.signedIn, cc.detail],
-    codex: [!!cx.installed, cx.detail],
-    anthropic: [!!sec.anthropic?.set, 'No API key'], openai: [!!sec.openai?.set, 'No API key'], openrouter: [!!sec.openrouter?.set, 'No API key'],
-    nkai: [true, ''],
-  };
+  const cx = await codex.detect().catch(() => ({ installed: false, detail: 'Codex not found' }));
+  const av = availability();
+  const ok = Object.fromEntries(Object.keys(threads.PROVIDERS).map((id) => [id, id === 'codex' ? [!!cx.installed, cx.detail] : [!!av[id]?.ready, av[id]?.why || 'Not set up']]));
+  if (isCloud()) syncWorkspace();
   return {
+    kind: isCloud() ? 'cloud' : 'desktop',
+    perms: isCloud() ? PERMS : ['supervised', 'edits'],
+    ...(isCloud() ? { newProjects: true } : {}),
     projects: (s.projects || []).map((p) => ({ path: String(p.path), name: String(p.name || path.basename(p.path)) })),
     providers: Object.entries(threads.PROVIDERS).map(([id, p]) => ({
       id, label: p.label, how: p.how, available: !!ok[id]?.[0], reason: ok[id]?.[0] ? '' : ok[id]?.[1] || 'Not set up',
       models: p.models.map((x) => ({ id: x.id, label: x.label })),
     })),
-    defaults: { provider: s.defaultProvider, model: s.defaultModel, perm: remotePerm(s) },
+    defaults: { provider: s.defaultProvider, model: s.defaultModel, perm: remotePerm(store.getSettings()) },
   };
 }
-// New threads started remotely use the person's default permission mode, but never full access.
-const remotePerm = (s) => (s.defaultPerm === 'edits' ? 'edits' : 'supervised');
+// New threads started remotely use the person's default permission mode, but never full access on a
+// desktop PC. A Hearth Cloud machine is a box set aside for agents: any mode, Full Access included.
+const PERMS = ['supervised', 'edits', 'full'];
+const remotePerm = (s, want) => {
+  if (isCloud()) return PERMS.includes(want) ? want : PERMS.includes(s.defaultPerm) ? s.defaultPerm : 'full';
+  return want === 'edits' || (!want && s.defaultPerm === 'edits') ? 'edits' : 'supervised';
+};
 
 let listAt = 0;
 async function listThreads() {
@@ -271,6 +277,8 @@ function metaOut(t) {
 // Large fields are cut so one tool result can't flood the link. The window still has the full thing.
 function slim(ev) {
   if (!ev || typeof ev !== 'object') return ev;
+  // Mockups are drawn only in the app: their HTML (up to 600 KB) stays on this PC.
+  if (ev.t === 'mockup' && typeof ev.html === 'string') ev = { ...ev, html: '', htmlCut: ev.html.length, note: 'Mockup shown in Hearth on the PC' };
   const out = {};
   for (const [k, v] of Object.entries(ev)) {
     if (typeof v === 'string') out[k] = v.length > MAX_FIELD ? v.slice(0, MAX_FIELD) + `\n... [${v.length - MAX_FIELD} more characters not sent]` : v;
@@ -310,10 +318,31 @@ async function sendInto(id, msg) {
   return { ok: true };
 }
 
+// Every folder in the Cloud workspace is a project.
+function syncWorkspace() {
+  let names = [];
+  try { names = fs.readdirSync(workspaceDir(), { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.')).map((d) => d.name); } catch { return; }
+  const s = store.getSettings();
+  const have = new Set((s.projects || []).map((p) => norm(p.path)));
+  const add = names.map((n) => path.join(workspaceDir(), n)).filter((p) => !have.has(norm(p)));
+  if (add.length) store.setSettings({ projects: [...(s.projects || []), ...add.map((p) => ({ path: p, name: path.basename(p) }))] });
+}
+export { syncWorkspace };
+
 async function startThread(a) {
   const s = store.getSettings();
+  // Cloud: "newProject" makes a fresh folder in the workspace (letters, digits, - _ . only)
+  if (isCloud() && typeof a.newProject === 'string' && a.newProject.trim()) {
+    const name = a.newProject.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) throw fail('bad_project', 'Folder names may use letters, digits, - _ and . only');
+    const dir = path.join(workspaceDir(), name);
+    await fs.promises.mkdir(dir, { recursive: true });
+    syncWorkspace();
+    a = { ...a, project: dir };
+  }
+  const s2 = store.getSettings();
   const want = typeof a.project === 'string' ? norm(a.project) : '';
-  const project = (s.projects || []).find((p) => norm(p.path) === want);
+  const project = (s2.projects || []).find((p) => norm(p.path) === want);
   if (!project) throw fail('bad_project', 'That folder is not one of the projects saved in Hearth');
   try { if (!(await fs.promises.stat(project.path)).isDirectory()) throw 0; } catch { throw fail('bad_project', 'That project folder is gone from this PC'); }
   const opts = await options();
@@ -324,7 +353,7 @@ async function startThread(a) {
   if (!model) model = a.provider === s.defaultProvider && prov.models.some((m) => m.id === s.defaultModel) ? s.defaultModel : (prov.models.find((m) => !m.locked) || prov.models[0])?.id ?? '';
   if (!prov.models.some((m) => m.id === model)) throw fail('bad_model', 'That model is not on the list Hearth reported');
   const msg = text(a.text);
-  const t = threads.create({ cwd: project.path, provider: prov.id, model, perm: remotePerm(s), remoteAt: Date.now() });
+  const t = threads.create({ cwd: project.path, provider: prov.id, model, perm: remotePerm(s, a.perm), remoteAt: Date.now() });
   threads.announce(t.id);
   threads.sendMessage(t.id, msg, store.getSecret).catch((e) => events.emit('toast', String(e?.message || e)));
   active();
@@ -363,7 +392,7 @@ function onThreadChannel(channel, d) {
 // Same relay, same allow-list, in the "c." namespace. Needs this PC's own remote control to be on (it is the
 // same connection). The relay never lists this PC to itself and refuses commands aimed at it.
 const CTL_OPS = new Set(['options', 'threads', 'thread', 'sub', 'send', 'start', 'stop', 'answer']);
-const CTL_KEYS = ['thread', 'text', 'project', 'provider', 'model', 'event', 'decision', 'limit'];
+const CTL_KEYS = ['thread', 'text', 'project', 'newProject', 'perm', 'provider', 'model', 'event', 'decision', 'limit'];
 let ctlDevices = [], ctlN = 0;
 const ctlPend = new Map();
 export const control = new EventEmitter();   // forwarded to the window: devices, meta, ev, resync, down

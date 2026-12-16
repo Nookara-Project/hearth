@@ -11,6 +11,7 @@ import * as store from './store.js';
 import { summarize } from './tools.js';
 import { MODELS } from './providers/claude-code.js';
 import { EventEmitter } from 'node:events';
+import { recallText, forget as forgetRecall } from './recall.js';
 
 const CLAUDE = path.join(os.homedir(), '.claude');
 const PROJECTS = path.join(CLAUDE, 'projects');
@@ -23,28 +24,22 @@ export const brainEvents = new EventEmitter();
 export function setBrain(patch, { from = 'local' } = {}) {
   const next = { ...getBrain(), ...patch };
   fs.writeFileSync(brainFile(), JSON.stringify(next, null, 1));
+  forgetRecall();
   brainEvents.emit('changed', next, from);
   return next;
 }
 
 // Extra system-prompt text for an agent: the default personality, then memories.
-export function promptExtras({ claudeCode = false } = {}) {
+export function promptExtras({ claudeCode = false, query = '' } = {}) {
   const b = getBrain();
   const parts = [];
   const p = b.personalities.find((x) => x.id === b.defaultPersonality);
   if (p?.prompt?.trim()) parts.push(`# Personality: ${p.name}\n${p.prompt.trim()}`);
-  if (b.memoriesOn && (!claudeCode || b.memoriesForClaudeCode)) {
-    const on = b.memories.filter((m) => m.on !== false);
-    if (on.length) {
-      let text = '# Things to remember about the user and their projects\n';
-      for (const m of on) {
-        const block = `\n## ${m.name}${m.description ? ' — ' + m.description : ''}\n${m.body.trim()}\n`;
-        if (text.length + block.length > 40000) { text += '\n(more memories left out for length)\n'; break; }
-        text += block;
-      }
-      parts.push(text);
-    }
-  }
+  // Claude Code reads its own memory for the project it's in; it gets these only when asked for in Settings
+  const mem = b.memoriesOn && (!claudeCode || b.memoriesForClaudeCode) ? recallText(query, { claudeCode }) : '';
+  if (mem) parts.push(mem);
+  // say so plainly when there are none, so a model doesn't pretend it has some
+  else if (!claudeCode) parts.push('# Memories\nYou have no saved memories about the user in this app (they can import them in Settings > Memories). If asked about memories or past sessions, say that honestly instead of guessing. You only know what is in this conversation.');
   return parts.join('\n\n');
 }
 

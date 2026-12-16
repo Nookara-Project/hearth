@@ -8,7 +8,9 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import * as store from './store.js';
 import * as dashboard from './dashboard.js';
+import os from 'node:os';
 import { getBrain, setBrain, brainEvents } from './importer.js';
+import { localClaudeMemories, cloudCacheFile, forget as forgetRecall } from './recall.js';
 
 export const API = 'https://nookara.cc';
 export const APP_ID = 'app_e9af9839b947a78c9e36';
@@ -98,6 +100,15 @@ async function finish(link) {
   return account();
 }
 
+// Hearth Cloud signs in with a device code (cli/hearth.mjs) and hands the token over here.
+export async function adoptToken(tokenValue, scopes) {
+  acc = { token: safeStorage.encryptString(tokenValue).toString('base64'), scopes, at: Date.now(), user: null };
+  writeJson(accFile(), acc);
+  try { await refreshMe(); } catch (e) { signOut(); throw e; }
+  syncNow().catch(() => {});
+  return account();
+}
+
 export async function refreshMe() {
   const me = await call('GET', '/account/me');
   const a = load();
@@ -151,6 +162,77 @@ async function putBig(k, at, data) {
   await putKey(k, { at, parts });
 }
 
+// ---------- Cloud Memories ----------
+// Personalities + memories live in the account's "brain" key; with them, each device uploads what Claude Code
+// remembers on it (ccmem-<device>), so agents on every device can use those notes too.
+const ids = (m) => [m.id, m.file, m.name && 'n:' + m.name.toLowerCase()].filter(Boolean);
+function mergeBrain(mine, theirs) {
+  if (!theirs) return mine;
+  const seen = new Set(mine.memories.flatMap(ids));
+  const memories = [...mine.memories, ...(theirs.memories || []).filter((m) => !ids(m).some((k) => seen.has(k)))];
+  const pids = new Set(mine.personalities.map((p) => p.id));
+  const personalities = [...mine.personalities, ...(theirs.personalities || []).filter((p) => !pids.has(p.id))];
+  return { ...mine, memories, personalities, defaultPersonality: mine.defaultPersonality || theirs.defaultPersonality || '' };
+}
+function myDevice() {
+  const s = store.getSettings();
+  let id = s.remoteDeviceId;
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(id || '')) { id = crypto.randomUUID(); store.setSettings({ remoteDeviceId: id }); }
+  return { id, name: process.env.HEARTH_CLOUD === '1' ? (process.env.HEARTH_NAME || s.cloudName || os.hostname()) : os.hostname() };
+}
+async function syncClaudeMemories(st) {
+  const dev = myDevice();
+  const list = store.getSettings().cloudClaudeMemories === false ? [] : localClaudeMemories();
+  const hash = crypto.createHash('sha1').update(JSON.stringify(list)).digest('hex');
+  const index = (await getKey('ccmem-index')) || { devices: {} };
+  if (hash !== st.ccHash || !index.devices[dev.id]) {
+    const at = Date.now();
+    await putBig('ccmem-' + dev.id, at, { name: dev.name, list });
+    index.devices[dev.id] = { name: dev.name, at, n: list.length };
+    await putKey('ccmem-index', index);
+    st.ccHash = hash;
+  }
+  let cache = { devices: {} }; try { cache = JSON.parse(fs.readFileSync(cloudCacheFile(), 'utf8')); } catch { /* first time */ }
+  let changed = false;
+  for (const [id, d] of Object.entries(index.devices)) {
+    if (id === dev.id) continue;
+    if (cache.devices[id]?.at === d.at) continue;
+    const r = await getBig('ccmem-' + id);
+    if (r?.data) { cache.devices[id] = { name: d.name, at: d.at, list: r.data.list || [] }; changed = true; }
+  }
+  for (const id of Object.keys(cache.devices)) if (!index.devices[id] || id === dev.id) { delete cache.devices[id]; changed = true; }
+  if (changed) { fs.writeFileSync(cloudCacheFile(), JSON.stringify(cache)); forgetRecall(); }
+  return Object.keys(index.devices).length + ' devices';
+}
+// Turning it on: this device's memories + personalities are merged into the account's, then both match.
+export async function enableCloudMemories() {
+  if (!token()) throw new Error('Sign in to Nookara first.');
+  const r = await getBig('brain');
+  const merged = mergeBrain(getBrain(), r?.data);
+  const at = Date.now();
+  await putBig('brain', at, merged);
+  applying = true; try { setBrain(merged, { from: 'sync' }); } finally { applying = false; }
+  const st = local(); st.brain = at; writeJson(syncFile(), st);
+  store.setSettings({ cloudMemories: true });
+  await syncNow().catch(() => {});
+  return { memories: merged.memories.length, personalities: merged.personalities.length };
+}
+// Turning it off: anything only in the account is copied here first, so nothing is lost; the account copy stays.
+export async function disableCloudMemories() {
+  let added = 0;
+  if (token()) {
+    const r = await getBig('brain').catch(() => null);
+    const before = getBrain();
+    const merged = mergeBrain(before, r?.data);
+    added = merged.memories.length - before.memories.length + merged.personalities.length - before.personalities.length;
+    if (added) { applying = true; try { setBrain(merged, { from: 'sync' }); } finally { applying = false; } }
+  }
+  try { fs.unlinkSync(cloudCacheFile()); } catch { /* none */ }
+  forgetRecall();
+  store.setSettings({ cloudMemories: false });
+  return { added };
+}
+
 let syncing = null;
 export function syncNow() {
   if (DEV() || !token()) return Promise.resolve({ skipped: true });
@@ -166,12 +248,13 @@ export function syncNow() {
         if (r && r.at > myAt) { dashboard.replace({ ...r.data, updatedAt: r.at }, { from: 'sync' }); st.dashboard = r.at; out.dashboard = 'pulled'; }
         else if (mine && (!r || r.at < myAt)) { st.dashboard = myAt || Date.now(); await putKey('dashboard', { at: st.dashboard, data: mine }); out.dashboard = 'pushed'; }
       }
-      // Personalities + memories
-      {
+      // Personalities + memories: only with Cloud Memories on (Settings > Memory)
+      if (store.getSettings().cloudMemories === true) {
         const r = await getBig('brain');
         if (r && r.at > (st.brain || 0)) { setBrain(r.data, { from: 'sync' }); st.brain = r.at; out.brain = 'pulled'; }
         else if (!r || r.at < (st.brain || 0) || !st.brain) { st.brain ||= Date.now(); await putBig('brain', st.brain, getBrain()); out.brain = 'pushed'; }
       }
+      if (store.getSettings().cloudMemories === true) out.claude = await syncClaudeMemories(st);
       // Preferences
       {
         const r = await getKey('prefs');

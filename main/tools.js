@@ -7,6 +7,9 @@ import { killTree } from './proc-kill.js';
 import { z } from 'zod';
 
 const MAX_OUT = 30000;
+const WIN = process.platform === 'win32';
+const SHELL = WIN ? 'PowerShell' : 'bash';
+const OS_NAME = WIN ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
 
 export const TOOL_DEFS = [
   {
@@ -35,7 +38,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'run_command',
-    description: 'Run a PowerShell command in the project root and return its output. Times out after 2 minutes.',
+    description: `Run a ${SHELL} command in the project root and return its output. Times out after 2 minutes.`,
     schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
     zod: z.object({ command: z.string() }),
   },
@@ -51,8 +54,12 @@ export function needsApproval(name, perm) {
 
 export function summarize(name, input) {
   if (!input || typeof input !== 'object') return '';
+  if (/show_mockup$/.test(String(name || ''))) return String(input.title || 'Mockup').slice(0, 160) + (input.id ? ' (update)' : '');
+  if (input.id && input.text) return `${String(input.id).slice(0, 8)}: ${String(input.text).slice(0, 160)}`;
+  if (input.id && /^[0-9a-f-]{36}$/.test(input.id)) return String(input.id).slice(0, 8);
+  if (input.task && !input.title) return String(input.task).slice(0, 200);
   if (input.ref != null) return `element ${input.ref}${input.text != null ? ': "' + String(input.text).slice(0, 80) + '"' : ''}`;
-  return String(input.command ?? input.path ?? input.file_path ?? input.pattern ?? input.url ?? input.direction ?? input.folder ?? '').slice(0, 200);
+  return String(input.command ?? input.title ?? input.query ?? input.path ?? input.file_path ?? input.pattern ?? input.url ?? input.direction ?? input.folder ?? '').slice(0, 200);
 }
 
 // Model-supplied paths are untrusted: keep them inside the project root.
@@ -76,7 +83,8 @@ function listFiles(dir, root, out = [], depth = 0) {
 
 function runCommand(command, cwd, signal) {
   return new Promise((resolve) => {
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { cwd, windowsHide: true });
+    const child = WIN ? spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { cwd, windowsHide: true })
+      : spawn('bash', ['-lc', command], { cwd, detached: true }); // own process group, so a stop kills its children too
     let out = '';
     const add = (b) => { if (out.length < MAX_OUT) out += b.toString(); };
     child.stdout.on('data', add);
@@ -145,6 +153,6 @@ export async function runTool(name, rawInput, root, signal, base = root) {
 }
 
 export const SYSTEM_PROMPT = (root) =>
-  `You are a coding agent working in the project at ${root} on Windows. ` +
+  `You are a coding agent working in the project at ${root} on ${OS_NAME}. Commands run in ${SHELL}. ` +
   'Use the tools to read and change files and run commands. Keep paths relative to the project root. ' +
   'Before changing a file, read it. When you are done, say briefly what you changed.';

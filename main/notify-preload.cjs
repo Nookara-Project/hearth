@@ -6,4 +6,5 @@ contextBridge.exposeInMainWorld('notify', {
   size: (h) => ipcRenderer.send('notify:size', h),
   dismiss: (id) => ipcRenderer.send('notify:dismiss', id),
   open: (id) => ipcRenderer.send('notify:open', id),
+  fix: (id) => ipcRenderer.send('notify:fix', id),
 });
